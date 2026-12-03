@@ -50,19 +50,40 @@ const normT = v => String(v || "").replace(/\s+/g, " ").trim();
 const LSK = "askesis_v1";
 const SET0 = { units: "kg", dist: "km", look: { mode: "auto", acc: "verdigris", icon: "phi" }, rest: 90, bar: 20, step: 2.5,
   plates: [25, 20, 15, 10, 5, 2.5, 1.25], measures: ["Body weight", "Waist"], away: [] };
-function blankDB() { return { v: 1, prog: null, set: clone(SET0), logs: {}, rm: {}, rmsrc: {}, body: {}, moves: {}, extra: {}, own: {}, dates: {} }; }
+const ME0 = { height: "", sex: "", age: "", rhr: "", mhr: "" };
+function blankDB() { return { v: 2, prog: null, set: clone(SET0), me: clone(ME0), goals: [], logs: {}, rm: {}, rmsrc: {}, body: {}, moves: {}, extra: {}, own: {}, dates: {} }; }
 let DB = blankDB();
 function normDB(x) {
   const d = blankDB();
   if (!x || typeof x !== "object") return d;
+  if (!(x.v >= 2)) migrate1(x);
   ["logs", "rm", "rmsrc", "body", "moves", "extra", "own", "dates"].forEach(k => { if (x[k] && typeof x[k] === "object") d[k] = x[k]; });
   d.set = Object.assign(clone(SET0), x.set || {});
   d.set.look = Object.assign(clone(SET0.look), (x.set && x.set.look) || {});
   if (!Array.isArray(d.set.away)) d.set.away = [];
   if (!Array.isArray(d.set.measures)) d.set.measures = clone(SET0.measures);
   if (!Array.isArray(d.set.plates)) d.set.plates = clone(SET0.plates);
+  d.me = Object.assign(clone(ME0), x.me || {});
+  Object.keys(ME0).forEach(k => { d.me[k] = d.me[k] == null ? "" : String(d.me[k]); });
+  d.goals = Array.isArray(x.goals) ? x.goals.filter(g => g && typeof g === "object" && g.kind).map(g => Object.assign({ id: uid() }, g)) : [];
   d.prog = x.prog ? normProg(x.prog) : null;
   return d;
+}
+// version 1 kept swim, row and ski erg distances in km or mi; version 2 keeps them in m (yd for swims in miles)
+function migrate1(x) {
+  const mi = !!(x.set && x.set.dist === "mi"), fine = sp => sp === "swim" || sp === "row" || sp === "ski";
+  const f = sp => sp === "swim" ? (mi ? 1760 : 1000) : (mi ? 1609.344 : 1000);
+  const scale = (s, k) => String(s == null ? "" : s).split(",").map(p => { const n = num(p); return n == null ? p.trim() : String(Math.round(n * k)); }).join(", ");
+  const day = d => { if (d && Array.isArray(d.sessions)) d.sessions.forEach(s => (s && s.items || []).forEach(it => { if (it && it.type === "cardio" && !it.sport) { it.sport = guessSport(it.name); if (fine(it.sport) && it.dist) it.dist = scale(it.dist, f(it.sport)); } })); };
+  if (x.prog && Array.isArray(x.prog.phases)) x.prog.phases.forEach(ph => { (ph.days || []).forEach(day); Object.values(ph.over || {}).forEach(m => Object.values(m || {}).forEach(day)); });
+  Object.values(x.dates || {}).forEach(day);
+  Object.values(x.own || {}).forEach(s => day({ sessions: [s] }));
+  Object.values(x.logs || {}).forEach(l => Object.values((l && l.v) || {}).forEach(o => {
+    if (!o || !o.cardio || o.sport) return;
+    o.sport = guessSport(o.name);
+    if (fine(o.sport) && num(o.dist) != null) o.dist = String(Math.round(num(o.dist) * f(o.sport)));
+  }));
+  x.v = 2;
 }
 let saveT = 0, storeOK = true;
 function load() {
@@ -84,14 +105,40 @@ const DU = () => DB.set.dist === "mi" ? "mi" : "km";
    phase = { id, name, len (days per cycle), reps (cycles), days: [day], over: { cycle: { day index: day } } }
    day = { rest, label, sessions: [session] }; session = { id, title, type, notes, items: [item] }
    Item fields that take one value per cycle accept a list: "8, 9, 10" means cycle 1 = 8, cycle 2 = 9, cycle 3 on = 10. */
-const TYPES = [["strength", "S", "Strength"], ["run", "R", "Run"], ["ruck", "P", "Ruck / pack"], ["swim", "W", "Swim"], ["cond", "C", "Conditioning"], ["mob", "M", "Mobility"], ["other", "O", "Other"]];
+const TYPES = [["strength", "S", "Strength"], ["run", "R", "Run"], ["ruck", "P", "Ruck / pack"], ["swim", "W", "Swim"], ["bike", "B", "Bike"], ["cond", "C", "Conditioning"], ["mob", "M", "Mobility"], ["other", "O", "Other"]];
 const typeOf = k => TYPES.find(t => t[0] === k) || TYPES[TYPES.length - 1];
-const ITEM_TYPES = [["lift", "Lift (sets and reps)"], ["cardio", "Run, ruck, swim, ride"], ["list", "Circuit or exercise list"], ["fields", "Things to log"], ["ticks", "Tick boxes"], ["note", "Note"]];
+/* ---------------- sports ----------------
+   Swims log in m (yd when distances are in miles), rows and ski ergs in m, everything else in km or mi. */
+const SPORTS = [["run", "Run"], ["ruck", "Ruck"], ["walk", "Walk / hike"], ["swim", "Swim"], ["bike", "Bike"], ["row", "Row"], ["ski", "Ski erg"], ["other", "Other"]];
+const sportLabel = k => (SPORTS.find(x => x[0] === k) || SPORTS[SPORTS.length - 1])[1];
+function guessSport(n) {
+  n = String(n || "").toLowerCase();
+  return /swim/.test(n) ? "swim" : /bike|cycl|ride|spin/.test(n) ? "bike" : /ski/.test(n) ? "ski" : /row|erg/.test(n) ? "row" : /ruck|pack|march/.test(n) ? "ruck" : /walk|hike/.test(n) ? "walk" : /run|jog|sprint|interval/.test(n) ? "run" : "other";
+}
+const SU = sp => sp === "swim" ? (DU() === "mi" ? "yd" : "m") : (sp === "row" || sp === "ski") ? "m" : DU();
+const fineUnit = sp => SU(sp) === "m" || SU(sp) === "yd";
+const hasLoad = sp => ["run", "ruck", "walk", "other"].indexOf(sp) >= 0;
+const fmtD = (sp, d) => d == null ? "" : (fineUnit(sp) ? Math.round(d) : Math.round(d * 100) / 100) + " " + SU(sp);
+const rateName = sp => sp === "bike" ? "Speed" : (sp === "row" || sp === "ski") ? "Split" : "Pace";
+const rateHigh = sp => sp === "bike";
+const rateFmt = (sp, v) => v == null ? "" : sp === "bike" ? (Math.round(v * 10) / 10) + " " + SU(sp) + "/h" : fmtMin(v) + (sp === "swim" ? " /100 " + SU(sp) : (sp === "row" || sp === "ski") ? " /500 m" : " /" + SU(sp));
+const rateSub = sp => sp === "bike" ? "Average speed (higher is faster)" : sp === "swim" ? "Pace per 100 " + SU(sp) + " (lower is faster)" : (sp === "row" || sp === "ski") ? "Split per 500 m (lower is faster)" : "Pace per " + SU(sp) + " (lower is faster)";
+// pace, speed or split from a distance (in the sport's unit) and a time in minutes
+function rateOf(sp, d, t) {
+  if (!(d > 0) || !(t > 0)) return null;
+  if (sp === "bike") return d / (t / 60);
+  if (sp === "swim") return t / d * 100;
+  if (sp === "row" || sp === "ski") return t / d * 500;
+  return t / d;
+}
+const minDist = sp => sp === "swim" ? 100 : (sp === "row" || sp === "ski") ? 500 : 1;
+const cardioName = it => normT(it.name) || sportLabel(it.sport);
+const ITEM_TYPES = [["lift", "Lift (sets and reps)"], ["cardio", "Cardio: run, swim, bike, row"], ["list", "Circuit or exercise list"], ["fields", "Things to log"], ["ticks", "Tick boxes"], ["note", "Note"]];
 function newItem(type) {
   const id = uid();
   switch (type) {
     case "lift": return { id, type, name: "", sets: "3", reps: "8", mode: "kg", load: "", rule: "none", inc: "", rest: "", hold: false };
-    case "cardio": return { id, type, name: "Run", desc: "", dist: "", time: "", load: "", hold: false };
+    case "cardio": return { id, type, sport: "run", name: "", desc: "", how: "steady", dist: "", time: "", load: "", reps: "", per: "dist", rdist: "", rtime: "", rest: "", pool: "", zone: "", hr: false, rpe: false, hold: false };
     case "list": return { id, type, name: "Circuit", rounds: "3", rest: "", rows: [{ name: "", reps: "", load: "" }], hold: false };
     case "fields": return { id, type, labels: ["Time", "Notes"] };
     case "ticks": return { id, type, label: "Rounds", n: "4", hold: false };
@@ -104,9 +151,15 @@ function normItem(it) {
   const base = newItem(ITEM_TYPES.some(t => t[0] === (it && it.type)) ? it.type : "note");
   const o = Object.assign(base, it || {});
   if (!o.id) o.id = uid();
+  if (o.type === "cardio") {
+    if (!(it && it.sport) || !SPORTS.some(x => x[0] === o.sport)) o.sport = guessSport(o.name);
+    if (o.how !== "int") o.how = "steady";
+    if (o.per !== "time") o.per = "dist";
+    o.hr = !!o.hr; o.rpe = !!o.rpe;
+  }
   if (o.type === "list") o.rows = (Array.isArray(o.rows) ? o.rows : []).map(r => ({ name: String(r.name || ""), reps: String(r.reps || ""), load: String(r.load || "") }));
   if (o.type === "fields") o.labels = (Array.isArray(o.labels) ? o.labels : []).map(String);
-  ["sets", "reps", "load", "inc", "rest", "dist", "time", "rounds", "n"].forEach(k => { if (o[k] != null && typeof o[k] !== "string") o[k] = String(o[k]); });
+  ["sets", "reps", "load", "inc", "rest", "dist", "time", "rounds", "n", "rdist", "rtime", "pool", "zone"].forEach(k => { if (o[k] != null && typeof o[k] !== "string") o[k] = String(o[k]); });
   return o;
 }
 function normDay(d) {
@@ -554,10 +607,11 @@ function viewDay(v) {
   v.append(dayBlock(resolveDay(r.inst, r.d)));
 }
 function dayBlock(rd) {
-  const inst = rd.inst, el = h("section", { class: "stack", "aria-label": "Day" }), aw = awayOf(rd.date), lab = rd.day.label;
+  const inst = rd.inst, el = h("section", { class: "stack", "aria-label": "Day" }), aw = awayOf(rd.date), lab = rd.day.label, ev = nextEvent(rd.date), evd = ev ? dnum(ev.date) - dnum(rd.date) : 0;
   el.append(h("div", { class: "dayhead" }, h("div", { class: "when", text: fmtLong(rd.date) + (rd.date === todayISO() ? ", today" : "") }),
     h("h1", { text: rd.all.length ? (rd.all.length > 1 ? plural(rd.all.length, "session") : rd.all[0].s.title) : "Rest" }),
-    h("div", { class: "where" }, h("span", { text: inst.ph.name }), h("span", { text: "Cycle " + (inst.k + 1) + "/" + inst.ph.reps }), h("span", { text: "Day " + (rd.d + 1) + "/" + inst.len }), lab ? h("span", { text: lab }) : null)));
+    h("div", { class: "where" }, h("span", { text: inst.ph.name }), h("span", { text: "Cycle " + (inst.k + 1) + "/" + inst.ph.reps }), h("span", { text: "Day " + (rd.d + 1) + "/" + inst.len }), lab ? h("span", { text: lab }) : null,
+      ev ? h("span", { class: "evc", text: evd ? plural(evd, "day") + " to " + ev.label : ev.label + " today" }) : null)));
   if (aw) el.append(h("div", { class: "banner away" }, h("b", { text: "Away: " + (aw.label || "away") }), " (" + fmtShort(aw.from) + " to " + fmtShort(aw.to) + "). " + (rd.all.length ? "Log what you did instead; the plan stays underneath." : "")));
   if (rd.src === "date") el.append(h("div", { class: "banner" }, "You changed this date only. ", h("button", { type: "button", class: "lnk", onclick: () => { delete DB.dates[rd.date]; save(); ui.flash = "This date is back to the program."; render(); } }, "Put it back")));
   else if (rd.src === "cycle") el.append(h("div", { class: "banner", text: "This day has its own plan in cycle " + (inst.k + 1) + "." }));
@@ -631,17 +685,7 @@ function itemView(occ, it) {
   const put = fn => setLog(occ, d => { d.v[it.id] = d.v[it.id] || {}; fn(d.v[it.id]); });
   if (it.type === "note") { box.append(h("p", { class: "notes", text: it.text })); return box; }
   if (it.type === "lift") return liftView(occ, it, val, box);
-  if (it.type === "cardio") {
-    const dist = cyc(it.dist, k), time = cyc(it.time, k), load = cyc(it.load, k), V = val || {};
-    const tgt = [dist ? dist + " " + DU() : "", time ? time : "", load ? load + " " + U() + " load" : ""].filter(Boolean).join(", ");
-    box.append(h("div", { class: "ih" }, h("b", { text: it.name || "Cardio" }), tgt ? h("span", { class: "rx", text: tgt + (held ? " (held step " + (k + 1) + ")" : "") }) : null));
-    if (it.desc) box.append(h("p", { class: "notes", text: it.desc }));
-    const pace = h("div", { class: "why" });
-    const paint = () => { const d = num((DB.logs[occ.key] && DB.logs[occ.key].v[it.id] || {}).dist), tm = parseTime((DB.logs[occ.key] && DB.logs[occ.key].v[it.id] || {}).time); pace.textContent = d && tm ? "Pace " + fmtMin(tm / d) + " per " + DU() : ""; };
-    const mk = (f, lab, ph, im) => field(lab, inp(V[f], x => { put(o => { o.cardio = true; o.name = it.name; o[f] = x; }); paint(); }, { ph, im }));
-    box.append(h("div", { class: "flds c3" }, mk("dist", "Distance (" + DU() + ")", dist || "", "decimal"), mk("time", "Time", time || "mm:ss", "text"), mk("load", "Load (" + U() + ")", load || "", "decimal")), pace);
-    paint(); return box;
-  }
+  if (it.type === "cardio") return cardioView(occ, it, val || {}, box, k, held, put);
   if (it.type === "list") {
     const rounds = parseInt(cyc(it.rounds, k), 10) || 0, V = val || {};
     box.append(h("div", { class: "ih" }, h("b", { text: it.name || "Circuit" }), rounds ? h("span", { class: "rx", text: plural(rounds, "round") + (it.rest ? ", rest " + it.rest : "") }) : null));
@@ -729,6 +773,65 @@ function bestE1rm(name, occ) {
   const k = liftKey(name); let best = null;
   logsByDate().forEach(x => { if (x.key === occ.key || (occ.date && x.date > occ.date)) return; Object.values(x.v || {}).forEach(o => { if (o && o.lift && liftKey(o.name) === k) { const b = bestSet(o); if (b && (best == null || b.e > best)) best = b.e; } }); });
   return best;
+}
+
+/* ---------------- cardio ---------------- */
+const restSecs = r => { r = String(r || "").trim(); if (!r) return 0; return r.indexOf(":") >= 0 ? (parseTime(r) || 0) * 60 : (num(r) || 0); };
+function cardioView(occ, it, V, box, k, held, put) {
+  const sp = it.sport, u = SU(sp), Z = hrZones(), zn = parseInt(it.zone, 10), pool = num(it.pool), isInt = it.how === "int";
+  const n0 = parseInt(cyc(it.reps, k), 10) || 0, rd = num(cyc(it.rdist, k)), rt = parseTime(cyc(it.rtime, k)), rs = cyc(it.rest, k), perT = it.per === "time";
+  const tgt = [];
+  if (isInt) tgt.push((n0 ? n0 + " x " : "") + (perT ? (cyc(it.rtime, k) || "reps") : (rd ? fmtD(sp, rd) : "reps")) + (rs ? ", rest " + rs : ""));
+  else { const dist = cyc(it.dist, k), time = cyc(it.time, k); if (dist) tgt.push(dist + " " + u); if (time) tgt.push(time); }
+  const load = hasLoad(sp) ? cyc(it.load, k) : ""; if (load) tgt.push(load + " " + U() + " load");
+  if (zn >= 1 && zn <= 5) tgt.push("zone " + zn + (Z ? " (" + Z.z[zn - 1].lo + " to " + Z.z[zn - 1].hi + " bpm)" : ""));
+  box.append(h("div", { class: "ih" }, h("b", { text: cardioName(it) }), tgt.length ? h("span", { class: "rx", text: tgt.join(", ") + (held ? " (held step " + (k + 1) + ")" : "") }) : null));
+  if (it.desc) box.append(h("p", { class: "notes", text: it.desc }));
+  const cur = () => (DB.logs[occ.key] && DB.logs[occ.key].v[it.id]) || {};
+  const tag = o => { o.cardio = true; o.name = cardioName(it); o.sport = sp; if (isInt) { o.how = "int"; o.per = it.per; o.rdist = rd; o.rtime = rt; } else delete o.how; };
+  const out = h("div", { class: "why", "aria-live": "polite" });
+  const lapsTxt = d => sp === "swim" && pool > 0 && d > 0 ? ", " + (Math.round(d / pool * 10) / 10) + " laps of " + fmtD(sp, pool) : "";
+  if (isInt) {
+    const logged = Array.isArray(V.reps) ? V.reps : [], n = Math.max(n0, logged.length, 1), rest = restSecs(rs), rows = h("div", { class: "reps" });
+    rows.append(h("div", { class: "rephead", "aria-hidden": "true" }, h("span", { text: "Rep" }), h("span", { text: perT ? "Distance (" + u + ")" : "Time" }), h("span", { text: rateName(sp) })));
+    const rateCell = [];
+    const paint = () => {
+      const R = cur().reps || [], vals = R.map(x => perT ? num(x) : parseTime(x));
+      rateCell.forEach((c, i) => { const x = vals[i], r = x > 0 ? (perT ? rateOf(sp, x, rt) : rateOf(sp, rd, x)) : null; c.textContent = r ? rateFmt(sp, r) : ""; });
+      const ok = vals.filter(x => x > 0), td = perT ? ok.reduce((a, x) => a + x, 0) : ok.length * (rd || 0), tt = perT ? ok.length * (rt || 0) : ok.reduce((a, x) => a + x, 0), r = rateOf(sp, td, tt);
+      out.textContent = ok.length ? plural(ok.length, "rep") + (td ? ", " + fmtD(sp, td) : "") + (tt ? " in " + fmtMin(tt) : "") + (r ? ", average " + rateFmt(sp, r) : "") + lapsTxt(td) : "";
+    };
+    for (let i = 0; i < n; i++) {
+      const c = h("span", { class: "rr" }); rateCell.push(c);
+      const x = inp(logged[i], v => { put(o => { tag(o); o.reps = Array.isArray(o.reps) ? o.reps : []; o.reps[i] = v; }); paint(); }, { im: perT ? "decimal" : "text", ph: perT ? "" : "m:ss", label: "Rep " + (i + 1) + (perT ? " distance" : " time") });
+      x.addEventListener("change", () => { if (rest && occ.date === todayISO() && (perT ? num(x.value) : parseTime(x.value)) > 0 && i < n - 1) startTimer(rest, "Rest"); });
+      rows.append(h("div", { class: "reprow" }, h("span", { class: "n", text: String(i + 1) }), x, c));
+    }
+    box.append(rows, h("div", { class: "row" }, h("button", { type: "button", class: "mini-btn", onclick: () => { put(o => { tag(o); o.reps = Array.isArray(o.reps) ? o.reps : []; o.reps.length = Math.max(o.reps.length, n); o.reps.push(""); }); render(); } }, "+ Rep")), out);
+    paint();
+  } else {
+    const paint = () => { const o = cur(), d = num(o.dist), t = parseTime(o.time), r = rateOf(sp, d, t); out.textContent = r ? rateName(sp) + " " + rateFmt(sp, r) + lapsTxt(d) : lapsTxt(d).replace(/^, /, ""); };
+    const mk = (f, lab, ph, im) => field(lab, inp(V[f], x => { put(o => { tag(o); o[f] = x; }); paint(); }, { ph, im }));
+    const dist = cyc(it.dist, k), time = cyc(it.time, k);
+    box.append(h("div", { class: "flds" + (hasLoad(sp) ? " c3" : "") }, mk("dist", "Distance (" + u + ")", dist || "", "decimal"), mk("time", "Time", time || "mm:ss", "text"), hasLoad(sp) ? mk("load", "Load (" + U() + ")", load || "", "decimal") : null), out);
+    paint();
+  }
+  if (it.hr || it.rpe) {
+    const extra = h("div", { class: "stack" });
+    if (it.hr) {
+      const zl = h("span", { class: "small" });
+      const pz = () => { const b = num(cur().hr), z = b ? zoneOf(b) : null; zl.textContent = !b ? "" : z == null ? "Add your heart rates in Setup to see your zone." : z === 0 ? "Below zone 1" : "Zone " + z; };
+      extra.append(h("div", { class: "awrow hrrow" }, h("span", null, "Average heart rate (bpm)", h("br"), zl), h("div", { style: "width:110px" }, inp(V.hr, x => { put(o => { tag(o); o.hr = x; }); pz(); }, { im: "numeric", label: "Average heart rate" }))));
+      pz();
+    }
+    if (it.rpe) {
+      const g = h("div", { class: "rpe", role: "group", "aria-label": "Effort, 1 to 10" });
+      for (let i = 1; i <= 10; i++) g.append(h("button", { type: "button", "aria-pressed": String(+V.rpe === i), onclick: ev => { const on = +cur().rpe !== i; put(o => { tag(o); if (on) o.rpe = i; else delete o.rpe; }); $$("button", g).forEach((b, j) => b.setAttribute("aria-pressed", String(on && j + 1 === i))); } }, String(i)));
+      extra.append(h("div", { class: "f" }, h("span", { class: "fl", text: "Effort (RPE): 1 easy, 10 flat out" }), g));
+    }
+    box.append(extra);
+  }
+  return box;
 }
 
 /* ---------------- did something else ---------------- */
@@ -834,13 +937,16 @@ function viewCycle(v, inst) {
 
 /* ---------------- welcome ---------------- */
 function viewWelcome(v) {
+  if (ui.su && !ui.incoming) return viewGuide(v);
   v.append(h("div", { class: "hero" },
     h("span", { class: "phiw", "aria-hidden": "true", html: '<svg class="phi" viewBox="0 0 24 24"><ellipse cx="12" cy="12" rx="6" ry="5"/><path d="M12 3.5v17M9.8 3.5h4.4M9.8 20.5h4.4"/></svg>' }),
     h("h1", { text: "Askesis" }),
     h("p", { text: "Greek for training. The Stoic Musonius Rufus taught that we are body and soul, so we train both. Build your program here, then log every session on your phone." }),
     DB.prog ? null : h("p", { class: "small", text: "Everything stays in this browser on this device. Back it up from Setup." })));
   if (ui.incoming) return viewIncoming(v);
-  v.append(h("div", { class: "stack" }, h("h2", { text: "Start from a template" }), h("div", { class: "tpl" }, TEMPLATES.map(t => h("button", { type: "button", onclick: () => adoptProgram(t.make(), true) }, h("b", { text: t.name }), h("span", { class: "small", text: t.blurb }))))));
+  v.append(h("div", { class: "card stack" }, h("h2", { text: "Build your own" }),
+    h("p", { text: "Tell Askesis about you and your goals, then lay out your program: its phases, how many days each cycle runs, and what each day holds." }),
+    h("button", { type: "button", class: "btn", onclick: () => startGuide(1) }, "Set up your program")));
   const file = h("input", { type: "file", accept: "application/json,.json", class: "hidden" });
   file.addEventListener("change", () => readFile(file, x => { if (x && x.prog) adoptProgram(x.prog, true); else if (x && x.db) restoreBackup(x); else toast("That file isn't an Askesis program or backup."); }));
   v.append(h("div", { class: "card stack" }, h("h2", { text: "Got a link or file?" }), h("p", { class: "small", text: "Open a shared program link in this browser and it loads here. A program file or a backup loads from the button below." }),
@@ -851,7 +957,7 @@ function viewIncoming(v) {
   v.append(h("div", { class: "card stack" }, h("h2", { text: "Load " + p.name + "?" }),
     h("p", { text: plural(p.phases.length, "phase") + ", " + plural(p.phases.reduce((a, ph) => a + ph.len * ph.reps, 0), "day") + ". " + p.phases.map(ph => ph.name + ": " + plural(ph.reps, "cycle") + " of " + plural(ph.len, "day")).join("; ") + "." }),
     p.note ? h("p", { class: "small", text: p.note }) : null,
-    DB.prog ? h("p", { class: "small", text: "This replaces " + DB.prog.name + ". Your logs, 1RMs and measurements stay." } ) : null,
+    DB.prog ? h("p", { class: "small", text: "This replaces " + DB.prog.name + ". Your logs, 1RMs, measurements and goals stay." } ) : null,
     h("button", { type: "button", class: "btn", onclick: () => { const x = ui.incoming; ui.incoming = null; adoptProgram(x, true); } }, "Use this program"),
     h("button", { type: "button", class: "btn ghost", onclick: () => { ui.incoming = null; render(); } }, "Not now")));
 }
@@ -870,7 +976,7 @@ function crumbs(parts) {
   return h("nav", { class: "crumbs", "aria-label": "Where you are" }, parts.map((p, i) => i < parts.length - 1 ? [h("button", { type: "button", onclick: () => { ui.b = p[1]; render(); window.scrollTo(0, 0); } }, p[0]), h("span", { text: "›" })] : h("span", { text: p[0] })));
 }
 function viewBuild(v) {
-  if (!DB.prog) return viewWelcome(v);
+  if (!DB.prog || ui.su) return viewWelcome(v);
   if (ui.flash) { v.append(h("div", { class: "banner good", role: "status", text: ui.flash })); ui.flash = ""; }
   const b = ui.b || {};
   if (b.own) return buildOwn(v, b);
@@ -906,8 +1012,8 @@ function shareCard() {
     h("button", { type: "button", class: "btn", onclick: () => shareProgram() }, "Share this program"),
     h("button", { type: "button", class: "btn ghost", onclick: () => downloadJSON({ app: "askesis", kind: "program", v: 1, prog: P }, slug(P.name) + ".askesis.json") }, "Save it as a file"),
     h("button", { type: "button", class: "btn ghost", onclick: () => file.click() }, "Load a program file"), file,
-    h("details", { class: "fold" }, h("summary", { text: "Start a new program" }), h("div", { class: "tpl" }, h("p", { class: "small", text: "Replaces " + P.name + ". Logs, 1RMs and measurements stay." }),
-      TEMPLATES.map(t => h("button", { type: "button", onclick: () => { ui.incoming = t.make(); go("today"); } }, h("b", { text: t.name }), h("span", { class: "small", text: t.blurb }))))), out);
+    h("details", { class: "fold" }, h("summary", { text: "Start a new program" }), h("div", { class: "stack" }, h("p", { class: "small", text: "Lay out a new program step by step. It replaces " + P.name + " when you finish. Logs, 1RMs, measurements and goals stay." }),
+      h("button", { type: "button", class: "btn ghost", onclick: () => startGuide(3) }, "Start a new program"))), out);
 }
 function buildPhase(v, b) {
   const P = DB.prog, ph = phaseById(b.phase), pi = P.phases.indexOf(ph), k = b.cyc;
@@ -980,7 +1086,7 @@ function sessList(d, b, ro) {
 function itemSummary(it) {
   switch (it.type) {
     case "lift": return (it.name || "Lift") + " " + it.sets + " x " + it.reps;
-    case "cardio": return (it.name || "Cardio") + (it.dist ? " " + it.dist + " " + DU() : "");
+    case "cardio": return cardioName(it) + (it.how === "int" ? (it.reps ? " " + it.reps + " x " + (it.per === "time" ? it.rtime : it.rdist ? it.rdist + " " + SU(it.sport) : "") : ", intervals") : (it.dist ? " " + it.dist + " " + SU(it.sport) : ""));
     case "list": return (it.name || "Circuit") + (it.rounds ? ", " + it.rounds + " rounds" : "");
     case "fields": return "Log: " + it.labels.filter(Boolean).join(", ");
     case "ticks": return (it.label || "Ticks") + " x " + it.n;
@@ -1030,10 +1136,23 @@ function itemEditor(s, it, i) {
       it.rule !== "none" ? f("inc", "Add each time (" + U() + ")", { im: "decimal", ph: String(stepKg()) }) : null);
     box.append(h("div", { class: "flds" }, f("rest", "Rest between sets", { ph: fmtMin((num(DB.set.rest) || 0) / 60) + " (default)" })), hold());
   } else if (it.type === "cardio") {
-    const name = inp(it.name, x => { it.name = x; save(); }, { ph: "Run, Ruck, Swim, Bike, Row", label: "Activity" }); name.setAttribute("list", "cardionames");
-    box.append(h("datalist", { id: "cardionames" }, ["Run", "Ruck", "Walk", "Swim", "Bike", "Row", "Ski erg", "Intervals"].map(n => h("option", { value: n }))),
-      field("Activity", name), f("desc", "How to do it", { ph: "e.g. 4 x 1600 m, 2 min rest, hard" }),
-      h("div", { class: "flds c3" }, f("dist", "Distance " + DU() + " (by cycle)", { im: "text" }), f("time", "Time (by cycle)", { ph: "40:00" }), f("load", "Load " + U() + " (by cycle)", { im: "text" })), hold());
+    const sp = it.sport, u = SU(sp), Z = hrZones();
+    const tick = (key, text) => h("label", { class: "chk small" }, (() => { const c = h("input", { type: "checkbox" }); c.checked = !!it[key]; c.addEventListener("change", () => { it[key] = c.checked; save(); }); return c; })(), text);
+    box.append(h("div", { class: "f" }, h("span", { class: "fl", text: "Sport" }), seg(SPORTS, sp, k => { it.sport = k; save(); render(); }, "Sport")),
+      f("name", "Name on the day (optional)", { ph: sp === "other" ? "e.g. Sled push" : "e.g. Easy " + sportLabel(sp).toLowerCase() }),
+      f("desc", "How to do it", { ph: sp === "swim" ? "e.g. 200 m warm-up, then any stroke" : "e.g. hard, even pace" }),
+      h("div", { class: "f" }, h("span", { class: "fl", text: "Format" }), seg([["steady", "One effort"], ["int", "Intervals"]], it.how, k => { it.how = k; save(); render(); }, "Format")));
+    if (it.how === "int") {
+      box.append(h("div", { class: "flds" }, f("reps", "Reps (by cycle)", { im: "text", ph: "8" }), f("rest", "Rest between reps", { ph: "1:00" })),
+        h("div", { class: "f" }, h("span", { class: "fl", text: "Each rep is set by" }), seg([["dist", "Distance"], ["time", "Time"]], it.per, k => { it.per = k; save(); render(); }, "Each rep is set by")),
+        it.per === "time" ? f("rtime", "Rep time (by cycle)", { ph: "1:00" }) : f("rdist", "Rep distance in " + u + " (by cycle)", { im: "text", ph: fineUnit(sp) ? "400" : "1" }),
+        h("p", { class: "small", text: it.per === "time" ? "On the day you log the distance of each rep." : "On the day you log the time of each rep. Logging one starts the rest timer." }));
+    } else box.append(h("div", { class: "flds" }, f("dist", "Distance " + u + " (by cycle)", { im: "text" }), f("time", "Time (by cycle)", { ph: "40:00" })));
+    if (hasLoad(sp)) box.append(f("load", "Load " + U() + " (by cycle, optional)", { im: "text", ph: sp === "ruck" ? "20" : "" }));
+    if (sp === "swim") box.append(f("pool", "Pool length in " + u + " (optional)", { im: "decimal", ph: "25 or 50" }));
+    const zs = h("select", { class: "in", "aria-label": "Heart rate zone" }, h("option", { value: "" }, "No target zone"), [1, 2, 3, 4, 5].map(n => h("option", { value: String(n) }, "Zone " + n + (Z ? " (" + Z.z[n - 1].lo + " to " + Z.z[n - 1].hi + " bpm)" : ""))));
+    zs.value = it.zone || ""; zs.addEventListener("change", () => { it.zone = zs.value; save(); });
+    box.append(field("Heart rate zone", zs, Z ? null : "Add your heart rates in Setup to see the bpm for each zone."), tick("hr", "Log average heart rate"), tick("rpe", "Log effort (RPE 1 to 10)"), hold());
   } else if (it.type === "list") {
     box.append(h("div", { class: "flds c3" }, f("name", "Name", { ph: "Circuit" }), f("rounds", "Rounds (by cycle)", { im: "text" }), f("rest", "Rest", { ph: "1:00" })));
     it.rows.forEach((r, j) => box.append(h("div", { class: "lrow" },
@@ -1088,6 +1207,72 @@ async function checkHash() {
   render();
 }
 
+/* ---------------- guided setup ----------------
+   First open: about you, goals, the program's shape, what each day holds, then the builder.
+   Starting a new program later skips to the program steps and replaces the old one at the end. */
+const GSTEPS = [[1, "About you"], [2, "Goals"], [3, "Program"], [4, "Days"]];
+function startGuide(step) {
+  step = DB.prog ? Math.max(3, step || 3) : (step || 1);
+  ui.su = { step, first: step, name: "", start: todayISO(), phase: "Phase 1", len: "7", reps: "8", loop: false, days: [] };
+  ui.gd = null; go(DB.prog ? "build" : "today");
+}
+function viewGuide(v) {
+  const S = ui.su, steps = GSTEPS.filter(x => x[0] >= S.first), at = Math.max(0, steps.findIndex(x => x[0] === S.step));
+  const to = n => { S.step = n; render(); window.scrollTo(0, 0); };
+  const back = () => { if (at > 0) to(steps[at - 1][0]); else { ui.su = null; render(); window.scrollTo(0, 0); } };
+  const nav = (label, next) => h("div", { class: "gnav" }, h("button", { type: "button", class: "btn ghost", onclick: back }, at > 0 ? "Back" : "Cancel"), h("button", { type: "button", class: "btn", onclick: next }, label));
+  v.append(h("ol", { class: "steps", "aria-label": "Setup steps" }, steps.map((x, i) => h("li", { class: i < at ? "past" : i === at ? "now" : null, "aria-current": i === at ? "step" : null }, x[1]))));
+  if (S.step === 1) {
+    v.append(h("h1", { text: "About you" }), h("p", { class: "small", text: "Fill in what you know and skip the rest. Your heart rates set your training zones and your weight starts your body chart. Change any of it later in Setup." }),
+      aboutCard(true), nav("Next", () => to(2)));
+    return;
+  }
+  if (S.step === 2) {
+    v.append(h("h1", { text: "Goals" }), h("p", { class: "small", text: "Add as many as you like, or none for now. Progress tracks each one, and events count down on the Day tab." }),
+      h("div", { class: "card" }, goalsEditor()), nav("Next", () => to(3)));
+    return;
+  }
+  const msg = h("p", { class: "small warnt", role: "alert" });
+  if (S.step === 3) {
+    const st = h("input", { class: "in", type: "date", value: S.start, "aria-label": "Day 1 is on" }); st.addEventListener("change", () => { if (isISO(st.value)) S.start = st.value; });
+    v.append(h("h1", { text: DB.prog ? "New program" : "Your program" }),
+      h("div", { class: "card stack" }, field("Program name", inp(S.name, x => { S.name = x; }, { label: "Program name", ph: "e.g. Selection prep" })), field("Day 1 is on", st),
+        field("First phase", inp(S.phase, x => { S.phase = x; }, { label: "First phase name" }), "Base, Build, Peak: whatever you call this block. Add more phases in the builder."),
+        h("div", { class: "flds" }, field("Days per cycle", inp(S.len, x => { S.len = x; }, { im: "numeric", label: "Days per cycle" })), field("Cycles", inp(S.reps, x => { S.reps = x; }, { im: "numeric", label: "Cycles" }))),
+        h("p", { class: "small", text: "A cycle is the run of days that repeats: 7 for a week, 8 or 10 for a shift roster. 7 days and 8 cycles makes an 8-week phase." }),
+        h("div", { class: "f" }, h("span", { class: "fl", text: "When it ends" }), seg([["stop", "Stop"], ["loop", "Repeat from the top"]], S.loop ? "loop" : "stop", k => { S.loop = k === "loop"; render(); }, "When it ends"))),
+      msg, nav("Next", () => {
+        const L = parseInt(S.len, 10), R = parseInt(S.reps, 10);
+        if (!(L >= 1 && L <= 42)) { msg.textContent = "Days per cycle runs from 1 to 42."; return; }
+        if (!(R >= 1 && R <= 104)) { msg.textContent = "Cycles runs from 1 to 104."; return; }
+        if (!isISO(S.start)) { msg.textContent = "Pick the date of day 1."; return; }
+        S.len = String(L); S.reps = String(R); to(4);
+      }));
+    return;
+  }
+  const L = clamp(parseInt(S.len, 10) || 7, 1, 42), list = h("div", { class: "gdays" });
+  S.days = Array.from({ length: L }, (_, i) => S.days[i] || "");
+  for (let i = 0; i < L; i++) {
+    const sel = h("select", { class: "in", "aria-label": "Day " + (i + 1) }, h("option", { value: "" }, "Rest"), TYPES.map(t => h("option", { value: t[0] }, t[2])));
+    sel.value = S.days[i]; sel.addEventListener("change", () => { S.days[i] = sel.value; });
+    list.append(h("div", { class: "gday" }, h("div", null, h("b", { text: "Day " + (i + 1) }), h("span", { class: "small", text: fmt(addDays(S.start, i)) })), sel));
+  }
+  v.append(...[h("h1", { text: "Training days" }),
+    h("p", { class: "small", text: "Pick what each day of the cycle holds. In the builder next you add the lifts, runs and the rest, and you can give any cycle or date its own version later." }),
+    h("div", { class: "card" }, list),
+    DB.prog ? h("p", { class: "small", text: "Creating it replaces " + DB.prog.name + ". Your logs, 1RMs, measurements and goals stay." }) : null,
+    nav("Create program", finishGuide)].filter(Boolean));
+}
+function finishGuide() {
+  const S = ui.su, L = clamp(parseInt(S.len, 10) || 7, 1, 42), R = clamp(parseInt(S.reps, 10) || 1, 1, 104), start = isISO(S.start) ? S.start : todayISO();
+  const wday = i => new Date(dnum(addDays(start, i)) * 864e5).toLocaleDateString(undefined, { weekday: "long", timeZone: "UTC" });
+  const days = Array.from({ length: L }, (_, i) => { const t = S.days[i], label = L === 7 ? wday(i) : ""; return t ? { rest: false, label, sessions: [newSession(typeOf(t)[2], t)] } : { rest: true, label, sessions: [] }; });
+  const pid = uid();
+  DB.prog = normProg({ id: uid(), name: normT(S.name) || "My program", start, loop: !!S.loop, phases: [{ id: pid, name: normT(S.phase) || "Phase 1", len: L, reps: R, days, over: {} }] });
+  saveNow(); ui.su = null; ui.gd = null; ui.sel = null; ui.b = { phase: pid };
+  ui.flash = DB.prog.name + " is set up. Tap a day, then a session, to add what's in it.";
+  go("build");
+}
 /* ---------------- progress ---------------- */
 function allVals(pred) { const out = []; logsByDate().forEach(x => Object.values(x.v || {}).forEach(o => { if (o && pred(o)) out.push({ log: x, o }); })); return out; }
 function liftNames() { const s = new Map(); allVals(o => o.lift).forEach(({ o }) => { if (o.name && bestSetAny(o)) s.set(liftKey(o.name), o.name); }); return Array.from(s.values()); }
@@ -1102,10 +1287,21 @@ function liftSeries(name) {
   });
   return Array.from(by.values()).sort((a, b) => a.date < b.date ? -1 : 1);
 }
-function cardioNames() { const s = new Map(); allVals(o => o.cardio && (num(o.dist) || parseTime(o.time))).forEach(({ o }) => s.set(normT(o.name).toLowerCase(), normT(o.name) || "Cardio")); return Array.from(s.values()); }
+// one cardio log as sport, distance and time; interval reps add up
+function cEff(o) {
+  const sp = o.sport || guessSport(o.name);
+  if (o.how === "int") {
+    const perT = o.per === "time", vals = (o.reps || []).map(x => perT ? num(x) : parseTime(x)).filter(x => x > 0);
+    const dist = perT ? vals.reduce((a, x) => a + x, 0) : vals.length * (num(o.rdist) || 0), time = perT ? vals.length * (num(o.rtime) || 0) : vals.reduce((a, x) => a + x, 0);
+    return { sp, dist: dist || null, time: time || null, reps: vals.length };
+  }
+  return { sp, dist: num(o.dist), time: parseTime(o.time), reps: 0 };
+}
+const cKey = o => (normT(o.name) || sportLabel(o.sport || guessSport(o.name))).toLowerCase();
+function cardioNames() { const s = new Map(); allVals(o => o.cardio).forEach(({ o }) => { const e = cEff(o); if (e.dist || e.time) s.set(cKey(o), normT(o.name) || sportLabel(e.sp)); }); return Array.from(s.values()); }
 function cardioSeries(name) {
   const k = normT(name).toLowerCase();
-  return allVals(o => o.cardio && normT(o.name).toLowerCase() === k).map(({ log, o }) => { const d = num(o.dist), t = parseTime(o.time); return { date: log.date, dist: d, time: t, pace: d && t ? t / d : null, load: num(o.load) }; }).filter(x => x.dist || x.time);
+  return allVals(o => o.cardio && cKey(o) === k).map(({ log, o }) => { const e = cEff(o); return { date: log.date, sp: e.sp, dist: e.dist, time: e.time, pace: rateOf(e.sp, e.dist, e.time), load: num(o.load), hr: num(o.hr), rpe: num(o.rpe), reps: e.reps }; }).filter(x => x.dist || x.time);
 }
 function fieldNames() { const s = new Set(); allVals(o => o.fields).forEach(({ o }) => Object.keys(o.f || {}).forEach(l => { if (num(o.f[l]) != null) s.add(l); })); return Array.from(s); }
 function sessionsOn(date) { return Object.values(DB.logs).filter(x => x && x.date === date && x.done && x.key.indexOf("day:") !== 0).length; }
@@ -1116,6 +1312,7 @@ function viewProgress(v) {
   let streak = 0; for (let w = 0; w < 104; w++) { const a = dnum(today) - 7 * w - 6, b = dnum(today) - 7 * w; if (doneLogs.some(x => dnum(x.date) >= a && dnum(x.date) <= b)) streak++; else break; }
   v.append(h("div", { class: "stats" }, h("div", { class: "stat" }, h("b", { text: String(inDays(7)) }), h("span", { text: (inDays(7) === 1 ? "session" : "sessions") + ", last 7 days" })),
     h("div", { class: "stat" }, h("b", { text: String(inDays(28)) }), h("span", { text: "last 28 days" })), h("div", { class: "stat" }, h("b", { text: String(streak) }), h("span", { text: streak === 1 ? "week in a row" : "weeks in a row" }))));
+  v.append(goalsCard());
   v.append(calendarCard());
   v.append(prCard());
   // lifts
@@ -1133,11 +1330,15 @@ function viewProgress(v) {
   const cn = cardioNames();
   if (cn.length) {
     if (cn.indexOf(ui.cardio) < 0) ui.cardio = cn[0];
-    const m = ui.cm || "dist", S = cardioSeries(ui.cardio).filter(x => m === "dist" ? x.dist : m === "pace" ? x.pace : x.time);
+    const all = cardioSeries(ui.cardio), sp = (all[all.length - 1] || {}).sp || "other";
+    const opts = [["dist", "Distance"], ["time", "Time"], ["pace", rateName(sp)]].concat(all.some(x => x.hr) ? [["hr", "Heart rate"]] : [], all.some(x => x.rpe) ? [["rpe", "Effort"]] : []);
+    const m = opts.some(o => o[0] === ui.cm) ? ui.cm : "dist", S = all.filter(x => x[m]);
+    const yf = y => m === "dist" ? fmtD(sp, y) : m === "pace" ? rateFmt(sp, y) : m === "hr" ? Math.round(y) + " bpm" : m === "rpe" ? String(r1(y)) : fmtMin(y);
+    const sub = m === "pace" ? rateSub(sp) : m === "hr" ? "Average heart rate" : m === "rpe" ? "Effort (RPE), 1 easy to 10 flat out" : m === "dist" ? "Distance (" + SU(sp) + ")" : "Time";
     const pick = h("select", { class: "in", "aria-label": "Activity" }, cn.map(n => h("option", { value: n }, n))); pick.value = ui.cardio; pick.addEventListener("change", () => { ui.cardio = pick.value; render(); });
-    const c = S.length ? lineChart(S.map(x => ({ x: fmtShort(x.date), y: m === "dist" ? x.dist : m === "pace" ? x.pace : x.time, sub: x.load ? x.load + " " + U() : "" })), { title: "Cardio: " + ui.cardio, sub: m === "pace" ? "Pace per " + DU() + " (lower is faster)" : m === "dist" ? "Distance" : "Time", yfmt: y => m === "dist" ? (Math.round(y * 10) / 10) + " " + DU() : fmtMin(y) })
-      : emptyChart("Cardio: " + ui.cardio, "No " + (m === "pace" ? "distance and time pairs" : m) + " logged yet.");
-    c.insertBefore(h("div", { class: "stack" }, pick, seg([["dist", "Distance"], ["time", "Time"], ["pace", "Pace"]], m, k => { ui.cm = k; render(); }, "Measure")), c.children[1]);
+    const c = S.length ? lineChart(S.map(x => ({ x: fmtShort(x.date), y: x[m], sub: [x.reps ? plural(x.reps, "rep") : "", x.load ? x.load + " " + U() : "", m !== "hr" && x.hr ? x.hr + " bpm" : ""].filter(Boolean).join(", ") })), { title: "Cardio: " + ui.cardio, sub, yfmt: yf, int: m === "rpe" || m === "hr" || (m === "dist" && fineUnit(sp)) })
+      : emptyChart("Cardio: " + ui.cardio, "No " + (m === "pace" ? "distance and time pairs" : opts.find(o => o[0] === m)[1].toLowerCase()) + " logged yet.");
+    c.insertBefore(h("div", { class: "stack" }, pick, seg(opts, m, k => { ui.cm = k; render(); }, "Measure")), c.children[1]);
     v.append(c);
   }
   // logged fields
@@ -1182,12 +1383,14 @@ function prCard() {
       h("span", { class: "small", text: "Best set " + fmtKg(be.b.kg) + " x " + be.b.reps + " on " + fmtShort(be.date) + ". Heaviest " + fmtKg(hv.top) + " " + U() + " on " + fmtShort(hv.date) + "." })));
   });
   cardioNames().forEach(n => {
-    const S = cardioSeries(n), far = S.filter(x => x.dist).sort((a, b) => b.dist - a.dist)[0], fast = S.filter(x => x.pace && x.dist >= 1).sort((a, b) => a.pace - b.pace)[0];
+    const S = cardioSeries(n); if (!S.length) return;
+    const sp = S[S.length - 1].sp, far = S.filter(x => x.dist).sort((a, b) => b.dist - a.dist)[0];
+    const fast = S.filter(x => x.pace && x.dist >= minDist(sp)).sort((a, b) => rateHigh(sp) ? b.pace - a.pace : a.pace - b.pace)[0];
     if (!far && !fast) return;
-    rows.push(h("div", { class: "p" }, h("span", null, h("b", { text: n })), h("b", { class: "pr", text: far ? (Math.round(far.dist * 10) / 10) + " " + DU() + " longest" : fmtMin(fast.pace) + " /" + DU() }),
-      h("span", { class: "small", text: [far ? "Longest on " + fmtShort(far.date) : "", fast ? "fastest pace " + fmtMin(fast.pace) + " per " + DU() + " (" + (Math.round(fast.dist * 10) / 10) + " " + DU() + ", " + fmtShort(fast.date) + ")" : ""].filter(Boolean).join(", ") + "." })));
+    rows.push(h("div", { class: "p" }, h("span", null, h("b", { text: n })), h("b", { class: "pr", text: far ? fmtD(sp, far.dist) + " longest" : rateFmt(sp, fast.pace) }),
+      h("span", { class: "small", text: [far ? "Longest on " + fmtShort(far.date) : "", fast ? "best " + rateName(sp).toLowerCase() + " " + rateFmt(sp, fast.pace) + " (" + fmtD(sp, fast.dist) + ", " + fmtShort(fast.date) + ")" : ""].filter(Boolean).join(", ") + "." })));
   });
-  return rows.length ? h("div", { class: "card stack" }, h("h2", { text: "Personal bests" }), h("div", { class: "prs" }, rows)) : emptyChart("Personal bests", "Your best lifts, longest efforts and fastest paces collect here as you log.");
+  return rows.length ? h("div", { class: "card stack" }, h("h2", { text: "Personal bests" }), h("div", { class: "prs" }, rows)) : emptyChart("Personal bests", "Your best lifts, longest efforts and best paces, speeds and splits collect here as you log.");
 }
 function bodyCard() {
   const ms = (DB.set.measures || []).filter(Boolean), today = todayISO(), date = ui.bdate || today, cur = DB.body[date] || {};
@@ -1200,7 +1403,8 @@ function bodyCard() {
     if (have.indexOf(ui.meas) < 0) ui.meas = have[0];
     const pts = Object.keys(DB.body).sort().filter(d => num(DB.body[d][ui.meas]) != null).map(d => ({ x: fmtShort(d), y: num(DB.body[d][ui.meas]) }));
     const pick = seg(have.map(m => [m, m]), ui.meas, k => { ui.meas = k; render(); }, "Measurement");
-    const c = lineChart(pts, { title: ui.meas, sub: plural(pts.length, "entry", "entries") }); c.insertBefore(pick, c.children[1]); box.append(c);
+    const gl = DB.goals.filter(g => g.kind === "body" && (g.measure || BW) === ui.meas && num(g.target) != null).pop();
+    const c = lineChart(pts, { title: ui.meas, sub: plural(pts.length, "entry", "entries"), ref: gl ? num(gl.target) : null, refLabel: gl ? "Goal " + fmtKg(num(gl.target)) : "" }); c.insertBefore(pick, c.children[1]); box.append(c);
   }
   return box;
 }
@@ -1214,11 +1418,180 @@ function weeksChart() {
   return pts.some(p => p.y) ? barChart(pts, { title: "Sessions a week", sub: "Last 12 weeks", yfmt: y => String(Math.round(y)) }) : emptyChart("Sessions a week", "Mark sessions done and your weekly count shows here.");
 }
 
+/* ---------------- you: body stats, heart rate zones, goals ---------------- */
+const BW = "Body weight";
+const r1 = x => Math.round(x * 10) / 10;
+// max heart rate: yours, or estimated from age (Tanaka, Monahan and Seals 2001: 208 - 0.7 x age)
+function hrMax() {
+  const m = num(DB.me.mhr); if (m > 0) return { bpm: Math.round(m), est: false };
+  const a = num(DB.me.age); return a > 0 ? { bpm: Math.round(208 - 0.7 * a), est: true } : null;
+}
+// five zones, 10% each from 50% to 100%: of heart rate reserve (Karvonen) when resting HR is known, otherwise of max
+function hrZones() {
+  const mx = hrMax(); if (!mx) return null;
+  const r = num(DB.me.rhr), base = r > 0 && r < mx.bpm ? r : 0, at = p => Math.round(base + (mx.bpm - base) * p);
+  return { max: mx, rest: base || null, z: [5, 6, 7, 8, 9].map((p, i) => ({ n: i + 1, lo: at(p / 10), hi: at((p + 1) / 10) })) };
+}
+function zoneOf(bpm) { const Z = hrZones(); if (!Z || !(bpm > 0)) return null; for (let i = 4; i >= 0; i--) if (bpm >= Z.z[i].lo) return i + 1; return 0; }
+function bodyDates(m) { return Object.keys(DB.body).filter(d => isISO(d) && DB.body[d] && num(DB.body[d][m]) != null).sort(); }
+function latestBody(m) { const ds = bodyDates(m); return ds.length ? { date: ds[ds.length - 1], val: num(DB.body[ds[ds.length - 1]][m]) } : null; }
+function firstBodyFrom(m, from) { const d = bodyDates(m).find(x => !isISO(from) || x >= from); return d ? { date: d, val: num(DB.body[d][m]) } : null; }
+function logBody(m, val, date) {
+  date = date || todayISO(); val = String(val == null ? "" : val).trim();
+  DB.body[date] = DB.body[date] || {};
+  if (val === "") delete DB.body[date][m]; else DB.body[date][m] = val;
+  if (!Object.keys(DB.body[date]).length) delete DB.body[date];
+  if (val !== "" && DB.set.measures.indexOf(m) < 0) DB.set.measures.push(m);
+  save();
+}
+const bodyUnit = m => /weight/i.test(m) ? " " + U() : "";
+const htUnit = () => U() === "lb" ? "in" : "cm";
+const htShow = () => { const c = num(DB.me.height); return c == null ? "" : String(U() === "lb" ? r1(c / 2.54) : r1(c)); };
+
+function aboutCard(withUnits) {
+  const M = DB.me, box = h("div", { class: "card stack" }, withUnits ? null : h("h2", { text: "About you" }));
+  if (withUnits) box.append(h("div", { class: "flds" },
+    h("div", { class: "f" }, h("span", { class: "fl", text: "Weight in" }), seg([["kg", "kg"], ["lb", "lb"]], U(), k => { DB.set.units = k; if (k === "lb" && DB.set.step === 2.5) DB.set.step = 5; if (k === "kg" && DB.set.step === 5) DB.set.step = 2.5; save(); render(); }, "Weight unit")),
+    h("div", { class: "f" }, h("span", { class: "fl", text: "Distance in" }), seg([["km", "km"], ["mi", "mi"]], DU(), k => { DB.set.dist = k; save(); render(); }, "Distance unit"))));
+  const bw = latestBody(BW), zbox = h("div");
+  const sx = h("select", { class: "in", "aria-label": "Sex" }, [["", "Not set"], ["f", "Female"], ["m", "Male"]].map(([k, l]) => h("option", { value: k }, l)));
+  sx.value = M.sex || ""; sx.addEventListener("change", () => { M.sex = sx.value; save(); });
+  const mhr = inp(M.mhr, x => { M.mhr = x.trim(); save(); paintZ(); }, { im: "numeric", label: "Max heart rate" });
+  const paintZ = () => { const e = hrMax(); mhr.placeholder = e && e.est ? "est. " + e.bpm : ""; zbox.innerHTML = ""; zbox.append(zoneTable()); };
+  box.append(h("div", { class: "flds" },
+    field("Height (" + htUnit() + ")", inp(htShow(), x => { const n = num(x); M.height = n == null ? "" : String(U() === "lb" ? r1(n * 2.54) : n); save(); }, { im: "decimal", label: "Height" })),
+    field("Body weight (" + U() + ")", inp(bw ? fmtKg(bw.val) : "", x => logBody(BW, x), { im: "decimal", label: "Body weight" }), bw && bw.date !== todayISO() ? "Last logged " + fmtShort(bw.date) + ". Type a new number to log today's." : null),
+    field("Sex", sx),
+    field("Age (years)", inp(M.age, x => { M.age = x.trim(); save(); paintZ(); }, { im: "numeric", label: "Age" })),
+    field("Resting heart rate (bpm)", inp(M.rhr, x => { M.rhr = x.trim(); save(); paintZ(); }, { im: "numeric", label: "Resting heart rate" })),
+    field("Max heart rate (bpm)", mhr, "Leave it blank to estimate it from your age.")));
+  box.append(zbox); paintZ();
+  return box;
+}
+function zoneTable() {
+  const Z = hrZones();
+  if (!Z) return h("p", { class: "small", text: "Add your age or your max heart rate to get five heart rate zones for cardio." });
+  const how = (Z.max.est ? "Max " + Z.max.bpm + " bpm, estimated from your age (208 − 0.7 × age). " : "Max " + Z.max.bpm + " bpm. ")
+    + (Z.rest ? "Zones are % of your heart rate reserve (Karvonen), from a resting rate of " + Z.rest + " bpm." : "Zones are % of max until you add a resting heart rate.");
+  return h("div", { class: "stack" }, h("h3", { text: "Heart rate zones" }), h("p", { class: "small", text: how }),
+    h("dl", { class: "kv" }, Z.z.map(z => [h("dt", { text: "Zone " + z.n + ", " + (40 + z.n * 10) + " to " + (50 + z.n * 10) + "%" }), h("dd", { text: z.lo + " to " + z.hi + " bpm" })])));
+}
+
+/* ---------------- goals ---------------- */
+const GOAL_KINDS = [["body", "Body"], ["lift", "Lift"], ["cardio", "Cardio"], ["event", "Event"]];
+function bestLift(name) {
+  const k = liftKey(name); let best = null;
+  liftSeries(name).forEach(x => { if (!best || x.e > best.e) best = { e: x.e, date: x.date }; });
+  const rm = num(DB.rm[k]); if (rm && (!best || rm > best.e)) best = { e: rm, date: DB.rmsrc[k] && DB.rmsrc[k].date, set: true };
+  return best;
+}
+// efforts at a distance (within 2%), from single efforts and from interval reps of that distance
+function cardioEfforts(sp, dist) {
+  const out = [], near = d => d > 0 && Math.abs(d - dist) <= dist * 0.02;
+  allVals(o => o.cardio && (o.sport || guessSport(o.name)) === sp).forEach(({ log, o }) => {
+    if (o.how === "int") { if (o.per !== "time" && near(num(o.rdist))) (o.reps || []).forEach(x => { const t = parseTime(x); if (t > 0) out.push({ t, date: log.date }); }); }
+    else { const d = num(o.dist), t = parseTime(o.time); if (near(d) && t > 0) out.push({ t, date: log.date }); }
+  });
+  return out;
+}
+function goalStatus(g) {
+  const today = todayISO();
+  if (g.kind === "event") {
+    const d = isISO(g.date) ? dnum(g.date) - dnum(today) : null;
+    return { title: g.label || "Event", note: g.note || "", frac: null, done: d != null && d < 0,
+      line: d == null ? "No date set." : d > 0 ? plural(d, "day") + " to go, " + fmt(g.date, { year: "numeric" }) + "." : d === 0 ? "Today." : "Was " + fmt(g.date, { year: "numeric" }) + "." };
+  }
+  if (g.kind === "body") {
+    const m = g.measure || BW, tg = num(g.target), u = bodyUnit(m), L = latestBody(m), title = m + " to " + fmtKg(tg) + u;
+    if (tg == null) return { title, line: "No target set.", frac: null };
+    if (!L) return { title, line: "Log " + m.toLowerCase() + " in Progress, Body, to track this.", frac: null };
+    const f0 = num(g.start) != null ? num(g.start) : (firstBodyFrom(m, g.made) || L).val;
+    const dir = Math.sign(tg - f0) || Math.sign(tg - L.val), done = dir === 0 || (dir < 0 ? L.val <= tg : L.val >= tg);
+    const frac = f0 !== tg ? clamp((f0 - L.val) / (f0 - tg), 0, 1) : (done ? 1 : 0);
+    return { title, frac, done, line: done ? "Reached: " + fmtKg(L.val) + u + " on " + fmtShort(L.date) + "." : fmtKg(r1(Math.abs(tg - L.val))) + u + " to go. Latest " + fmtKg(L.val) + u + " on " + fmtShort(L.date) + "." };
+  }
+  if (g.kind === "lift") {
+    const tg = num(g.target), b = g.lift ? bestLift(g.lift) : null, title = (g.lift || "Lift") + ": 1RM " + fmtKg(tg) + " " + U();
+    if (!b) return { title, line: "Log a set of " + (g.lift || "it") + " to track this.", frac: null };
+    const done = b.e >= tg - 1e-9;
+    return { title, frac: clamp(b.e / tg, 0, 1), done, line: (b.set ? "Your 1RM " : "Best est. 1RM ") + fmtKg(r1(b.e)) + " " + U() + (isISO(b.date) ? " (" + fmtShort(b.date) + ")" : "") + (done ? ". Reached." : ": " + fmtKg(r1(tg - b.e)) + " " + U() + " to go.") };
+  }
+  const sp = g.sport || "run", d = num(g.dist), tt = parseTime(g.time), title = sportLabel(sp) + " " + fmtD(sp, d) + (tt ? " in " + fmtMin(tt) : "");
+  if (!d || !tt) return { title, line: "Set a distance and a time.", frac: null };
+  const E = cardioEfforts(sp, d);
+  if (!E.length) return { title, line: "No " + fmtD(sp, d) + " logged yet. Efforts within 2% of the distance count, interval reps included.", frac: null };
+  const b = E.reduce((a, x) => x.t < a.t ? x : a, E[0]), done = b.t <= tt + 1e-9;
+  return { title, frac: clamp(tt / b.t, 0, 1), done, line: "Best " + fmtMin(b.t) + " on " + fmtShort(b.date) + (done ? ". Reached." : ": " + fmtMin(b.t - tt) + " to go.") };
+}
+function goalRow(g, ctl) {
+  const st = goalStatus(g);
+  return h("div", { class: "goal" + (st.done ? " hit" : "") }, h("div", { class: "gt" }, h("b", { text: st.title }), ctl || null),
+    st.frac != null ? h("div", { class: "gbar", role: "progressbar", "aria-label": st.title, "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(Math.round(st.frac * 100)) }, h("i", { style: "width:" + (st.frac * 100).toFixed(1) + "%" })) : null,
+    h("span", { class: "small", text: st.line }), st.note ? h("span", { class: "gn", text: st.note }) : null);
+}
+function goalsCard() {
+  if (!DB.goals.length) return emptyChart("Goals", "Set body, lift, cardio and event goals in Setup and track them here.");
+  return h("div", { class: "card stack" }, h("h2", { text: "Goals" }), h("div", { class: "goals" }, DB.goals.map(g => goalRow(g))));
+}
+// the next event on or after a date
+function nextEvent(date) {
+  return DB.goals.filter(g => g.kind === "event" && isISO(g.date) && g.date >= date).sort((a, b) => a.date < b.date ? -1 : 1)[0] || null;
+}
+const gdBlank = kind => ({ kind: kind || "body", measure: BW, target: "", lift: "", sport: "run", dist: "", time: "", date: "", label: "", note: "" });
+function goalsEditor() {
+  const box = h("div", { class: "stack" });
+  if (DB.goals.length) box.append(h("div", { class: "goals" }, DB.goals.map(g => goalRow(g, h("button", { type: "button", class: "mini-btn del", "aria-label": "Remove goal: " + goalStatus(g).title, onclick: () => { DB.goals = DB.goals.filter(x => x !== g); save(); render(); } }, "Remove")))));
+  else box.append(h("div", { class: "empty", text: "No goals yet." }));
+  const D = ui.gd = ui.gd || gdBlank();
+  const fx = (k, label, o) => field(label, inp(D[k], x => { D[k] = x; }, Object.assign({ label }, o || {})));
+  const form = h("div", { class: "stack gform" }, h("h3", { text: "Add a goal" }), seg(GOAL_KINDS, D.kind, k => { D.kind = k; render(); }, "Kind of goal"));
+  if (D.kind === "body") {
+    const mi = inp(D.measure, x => { D.measure = x; }, { label: "Measurement" }); mi.setAttribute("list", "measnames");
+    form.append(h("datalist", { id: "measnames" }, (DB.set.measures || []).filter(Boolean).map(n => h("option", { value: n }))),
+      h("div", { class: "flds" }, field("Measurement", mi), fx("target", "Target" + (/weight/i.test(D.measure) ? " (" + U() + ")" : ""), { im: "decimal" })));
+  } else if (D.kind === "lift") {
+    const li = inp(D.lift, x => { D.lift = x; }, { label: "Lift", ph: "e.g. Back squat" }); li.setAttribute("list", "goallifts");
+    form.append(h("datalist", { id: "goallifts" }, Array.from(new Set(LIFT_NAMES().concat(liftNames()))).map(n => h("option", { value: n }))),
+      h("div", { class: "flds" }, field("Lift", li), fx("target", "Target 1RM (" + U() + ")", { im: "decimal" })));
+  } else if (D.kind === "cardio") {
+    const ss = h("select", { class: "in", "aria-label": "Sport" }, SPORTS.map(([k, l]) => h("option", { value: k }, l)));
+    ss.value = D.sport; ss.addEventListener("change", () => { D.sport = ss.value; render(); });
+    form.append(field("Sport", ss), h("div", { class: "flds" }, fx("dist", "Distance (" + SU(D.sport) + ")", { im: "decimal", ph: fineUnit(D.sport) ? "400" : "5" }), fx("time", "Target time", { ph: "22:00" })));
+  } else {
+    const di = h("input", { class: "in", type: "date", value: D.date || "", "aria-label": "Date" }); di.addEventListener("change", () => { D.date = di.value; });
+    form.append(h("div", { class: "flds" }, field("Date", di), fx("label", "What it is", { ph: "e.g. Selection course" })),
+      field("What you want from it", area(D.note, x => { D.note = x; }, "e.g. pass every test, finish strong", 2)));
+  }
+  const msg = h("p", { class: "small", role: "alert" });
+  form.append(msg, h("button", { type: "button", class: "btn ghost", onclick: () => { const g = makeGoal(D); if (typeof g === "string") { msg.textContent = g; return; } DB.goals.push(g); ui.gd = gdBlank(D.kind); save(); render(); } }, "Add goal"));
+  box.append(form);
+  return box;
+}
+function makeGoal(D) {
+  const g = { id: uid(), kind: D.kind, made: todayISO() };
+  if (D.kind === "body") {
+    const m = normT(D.measure) || BW, t = num(D.target); if (t == null) return "Enter a target number.";
+    g.measure = m; g.target = String(t); const L = latestBody(m); if (L) g.start = String(L.val);
+    if (DB.set.measures.indexOf(m) < 0) DB.set.measures.push(m);
+  } else if (D.kind === "lift") {
+    const t = num(D.target); if (!normT(D.lift)) return "Enter the lift."; if (!(t > 0)) return "Enter a target 1RM.";
+    g.lift = normT(D.lift); g.target = String(t);
+  } else if (D.kind === "cardio") {
+    const d = num(D.dist), t = parseTime(D.time); if (!(d > 0)) return "Enter a distance."; if (!(t > 0)) return "Enter a target time, like 22:00.";
+    g.sport = D.sport; g.dist = String(d); g.time = String(D.time).trim();
+  } else {
+    if (!isISO(D.date)) return "Pick a date.";
+    g.date = D.date; g.label = normT(D.label) || "Event"; g.note = String(D.note || "").trim();
+  }
+  return g;
+}
 /* ---------------- setup ---------------- */
 function viewSetup(v) {
   const S = DB.set;
   v.append(h("h1", { text: "Setup" }));
   if (!storeOK) v.append(h("div", { class: "banner warn", text: "This browser isn't saving. Private browsing blocks it. Export a backup now and open Askesis in a normal window." }));
+  v.append(aboutCard(false));
+  v.append(h("div", { class: "card stack" }, h("h2", { text: "Goals" }), goalsEditor()));
   // units and gym
   v.append(h("div", { class: "card stack" }, h("h2", { text: "Units and gym" }),
     h("div", { class: "flds" }, h("div", { class: "f" }, h("span", { class: "fl", text: "Weight" }), seg([["kg", "kg"], ["lb", "lb"]], U(), k => { S.units = k; if (k === "lb" && S.step === 2.5) S.step = 5; if (k === "kg" && S.step === 5) S.step = 2.5; save(); render(); }, "Weight unit")),
@@ -1245,7 +1618,7 @@ function viewSetup(v) {
     h("p", { text: "Your program and " + plural(nLogs, "log entry", "log entries") + " live in this browser only. Clearing site data, or a new phone, loses them. Save a backup now and then, and keep it somewhere safe." }),
     h("button", { type: "button", class: "btn", onclick: () => { downloadJSON({ app: "askesis", kind: "backup", v: 1, saved: new Date().toISOString(), db: DB }, "askesis-backup-" + todayISO() + ".json"); } }, "Save a backup"),
     h("button", { type: "button", class: "btn ghost", onclick: () => file.click() }, "Restore from a backup"), file));
-  v.append(h("div", { class: "card stack" }, h("h2", { text: "Erase" }), h("p", { class: "small", text: "Deletes your program, logs, 1RMs and measurements from this browser. Save a backup first if you might want them." }),
+  v.append(h("div", { class: "card stack" }, h("h2", { text: "Erase" }), h("p", { class: "small", text: "Deletes your program, logs, 1RMs, measurements, goals and details about you from this browser. Save a backup first if you might want them." }),
     twoTap("Erase everything", "Tap again to erase everything", () => { DB = blankDB(); saveNow(); ui.sel = null; ui.b = null; toast("Erased."); go("today"); })));
   v.append(h("div", { class: "card stack" }, h("h2", { text: "About" }),
     h("p", { class: "small", text: "Askesis (ἄσκησις) is Greek for training. Musonius Rufus, a Roman Stoic of the first century, taught that since a person is body and soul, we should train both." }),
@@ -1300,53 +1673,6 @@ function lookCard() {
   return box;
 }
 
-/* ---------------- starter programs ---------------- */
-const T = {
-  L: (name, sets, reps, mode, load, rule, inc, rest) => ({ id: uid(), type: "lift", name, sets: String(sets), reps: String(reps), mode: mode || "kg", load: load || "", rule: rule || "none", inc: inc || "", rest: rest || "", hold: false }),
-  C: (name, desc, dist, time, load, hold) => ({ id: uid(), type: "cardio", name, desc: desc || "", dist: dist || "", time: time || "", load: load || "", hold: !!hold }),
-  X: (name, rounds, rest, rows) => ({ id: uid(), type: "list", name, rounds: String(rounds), rest: rest || "", rows: rows.map(r => ({ name: r[0], reps: r[1], load: r[2] || "" })), hold: false }),
-  F: labels => ({ id: uid(), type: "fields", labels }),
-  N: text => ({ id: uid(), type: "note", text }),
-  S: (title, type, notes, items) => ({ id: uid(), title, type, notes: notes || "", items }),
-  D: (label, sessions) => ({ rest: !sessions || !sessions.length, label: label || "", sessions: sessions || [] }),
-  P: (name, len, reps, days) => ({ id: uid(), name, len, reps, days, over: {} })
-};
-const WEEK = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
-const TEMPLATES = [
-  { name: "Blank week", blurb: "Seven empty days that repeat. Add your own sessions.", make: () => ({ name: "My program", phases: [T.P("Phase 1", 7, 8, WEEK.map(d => T.D(d)))] }) },
-  { name: "Full body, three days a week", blurb: "Eight weeks. Monday, Wednesday, Friday. Add weight each time you make every rep. Start it on a Monday.", make: () => {
-    const A = () => T.S("Full body A", "strength", "Warm up with lighter sets of the first lift.", [T.L("Back squat", 3, 5, "kg", "", "linear", "2.5", "2:30"), T.L("Bench press", 3, 5, "kg", "", "linear", "2.5", "2:30"), T.L("Barbell row", 3, 8, "kg", "", "linear", "2.5", "1:30")]);
-    const B = () => T.S("Full body B", "strength", "", [T.L("Deadlift", 1, 5, "kg", "", "linear", "5", "3:00"), T.L("Overhead press", 3, 5, "kg", "", "linear", "2.5", "2:30"), T.L("Pull-ups", 3, "6-10", "free", "", "none", "", "1:30")]);
-    const C = () => T.S("Full body C", "strength", "", [T.L("Back squat", 3, 5, "kg", "", "linear", "2.5", "2:30"), T.L("Bench press", 3, 5, "kg", "", "linear", "2.5", "2:30"), T.L("Chin-ups", 3, "6-10", "free", "", "none", "", "1:30")]);
-    return { name: "Full body, 3 days", note: "First session: pick weights you could lift 2 or 3 more times. After that the app adds weight whenever you make every rep.", phases: [T.P("Build", 7, 8, [T.D("Monday", [A()]), T.D("Tuesday"), T.D("Wednesday", [B()]), T.D("Thursday"), T.D("Friday", [C()]), T.D("Saturday"), T.D("Sunday")])] };
-  } },
-  { name: "Upper / lower, four days", blurb: "Eight weeks of 8 to 12 reps. Same weight until every set hits 12, then add weight.", make: () => {
-    const up = t => T.S("Upper " + t, "strength", "", [T.L(t === "A" ? "Bench press" : "Incline dumbbell press", 3, "8-12", "kg", "", "double", "2.5", "2:00"), T.L(t === "A" ? "Barbell row" : "Lat pulldown", 3, "8-12", "kg", "", "double", "2.5", "1:30"), T.L(t === "A" ? "Overhead press" : "Dumbbell shoulder press", 3, "8-12", "kg", "", "double", "2", "1:30"), T.L("Curl", 2, "10-15", "kg", "", "double", "1", "1:00")]);
-    const lo = t => T.S("Lower " + t, "strength", "", [T.L(t === "A" ? "Back squat" : "Deadlift", 3, t === "A" ? "8-12" : "5-8", "kg", "", "double", "2.5", "2:30"), T.L(t === "A" ? "Romanian deadlift" : "Front squat", 3, "8-12", "kg", "", "double", "2.5", "2:00"), T.L("Walking lunge", 2, "10-12", "kg", "", "double", "2", "1:30"), T.L("Calf raise", 3, "12-15", "kg", "", "double", "2.5", "1:00")]);
-    return { name: "Upper / lower", phases: [T.P("Hypertrophy", 7, 8, [T.D("Monday", [up("A")]), T.D("Tuesday", [lo("A")]), T.D("Wednesday"), T.D("Thursday", [up("B")]), T.D("Friday", [lo("B")]), T.D("Saturday"), T.D("Sunday")])] };
-  } },
-  { name: "Strength by percentages", blurb: "Four-week waves off your 1RM: 8s, 6s, 4s, then a light week. Enter your 1RMs in Setup first.", make: () => {
-    const lift = n => T.L(n, "4, 4, 3, 3", "8, 6, 4, 5", "pct", "65-70, 70-75, 80-85, 55-60", "none", "", "2:30");
-    return { name: "Percentage waves", note: "Week 4 is light on purpose. Run the phase again for another wave once your 1RMs update.", phases: [T.P("Wave", 7, 4, [T.D("Monday", [T.S("Squat and bench", "strength", "", [lift("Back squat"), lift("Bench press")])]), T.D("Tuesday"), T.D("Wednesday"), T.D("Thursday", [T.S("Deadlift and press", "strength", "", [lift("Deadlift"), lift("Overhead press")])]), T.D("Friday"), T.D("Saturday"), T.D("Sunday")])] };
-  } },
-  { name: "4 on, 4 off roster", blurb: "An 8-day cycle for shift work: strength, intervals, a ruck that only steps up when you finish it, swim, circuit. Six cycles.", make: () => {
-    const sA = T.S("Strength A", "strength", "", [T.L("Back squat", 3, 6, "kg", "", "linear", "2.5", "2:30"), T.L("Bench press", 3, 6, "kg", "", "linear", "2.5", "2:30"), T.L("Pull-ups", 3, "6-10", "free", "", "none", "", "1:30")]);
-    const sB = T.S("Strength B", "strength", "", [T.L("Deadlift", 3, 5, "kg", "", "linear", "5", "3:00"), T.L("Overhead press", 3, 6, "kg", "", "linear", "2.5", "2:00"), T.L("Dumbbell row", 3, 10, "kg", "", "double", "2", "1:30")]);
-    const run = T.S("Intervals", "run", "Warm up 10 minutes easy first.", [T.C("Run", "Repeats at a hard, even pace with 2 minutes easy between.", "", "", "", false), T.F(["Repeats", "Average split"])]);
-    const ruck = T.S("Ruck", "ruck", "Walk only. Boots you'd wear on the job.", [T.C("Ruck", "Steady walking pace.", "6, 8, 10, 12, 14, 16", "", "15, 15, 18, 20, 20, 22", true)]);
-    const swim = T.S("Swim", "swim", "", [T.C("Swim", "Continuous, any stroke.", "0.8, 1, 1.2, 1.4, 1.5, 1.6", "", "", false)]);
-    const circ = T.S("Circuit", "cond", "", [T.X("Circuit", 4, "1:00", [["Burpees", "10", ""], ["Kettlebell swing", "15", "24kg KB"], ["Push-ups", "15", ""], ["Bear crawl", "20m", ""]])]);
-    return { name: "4 on, 4 off", note: "Day 1 is the first day of your four on. The ruck holds its distance and load until you complete it.", phases: [T.P("Base", 8, 6, [T.D("Shift 1", [sA]), T.D("Shift 2", [run]), T.D("Shift 3", [sB]), T.D("Shift 4"), T.D("Off 1", [ruck]), T.D("Off 2", [swim]), T.D("Off 3", [circ]), T.D("Off 4")])] };
-  } },
-  { name: "Run and ruck base", blurb: "Eight weeks: an easy run, intervals, a long run and a ruck. The long run and ruck only step up when you finish them.", make: () => ({
-    name: "Run and ruck base", phases: [T.P("Base", 7, 8, [T.D("Monday"),
-      T.D("Tuesday", [T.S("Easy run", "run", "Conversational pace.", [T.C("Run", "", "5, 5, 6, 6, 7, 7, 8, 8", "", "", false)])]), T.D("Wednesday"),
-      T.D("Thursday", [T.S("Intervals", "run", "Warm up 10 minutes first.", [T.C("Run", "4-6 x 800 m hard, 2 min easy jog between.", "", "", "", false), T.F(["Repeats", "Average split"])])]), T.D("Friday"),
-      T.D("Saturday", [T.S("Long run", "run", "", [T.C("Run", "Easy and steady.", "8, 9, 10, 11, 12, 13, 14, 16", "", "", true)])]),
-      T.D("Sunday", [T.S("Ruck", "ruck", "Walk only.", [T.C("Ruck", "", "5, 6, 7, 8, 9, 10, 11, 12", "", "10, 10, 12, 12, 15, 15, 18, 18", true)])])])]
-  }) }
-];
-
 /* ---------------- tabs and render ---------------- */
 const VIEWS = { today: viewDay, plan: viewPlan, build: viewBuild, progress: viewProgress, setup: viewSetup };
 function render() {
@@ -1368,7 +1694,7 @@ $$("#timer button").forEach(b => b.addEventListener("click", () => {
   if (t === "x") return stopTimer();
   TMR.end += (+t) * 1000; TMR.total = Math.max(TMR.total, Math.ceil((TMR.end - Date.now()) / 1000)); TMR.rang = false; tickTimer();
 }));
-if (typeof window.__askesisTest === "function") window.__askesisTest({ get DB() { return DB; }, set DB(x) { DB = x; }, ui, render, go, instAt, resolveDay, liftPlan, stepOf, normProg, packProg, unpackProg, TEMPLATES, adoptProgram, saveNow, e1rm });
+if (typeof window.__askesisTest === "function") window.__askesisTest({ get DB() { return DB; }, set DB(x) { DB = x; }, ui, render, go, instAt, resolveDay, liftPlan, stepOf, normProg, normDB, packProg, unpackProg, adoptProgram, saveNow, e1rm, hrZones, zoneOf, goalStatus, rateOf, startGuide });
 load();
 render();
 checkHash();
