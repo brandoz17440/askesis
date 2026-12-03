@@ -1,0 +1,1389 @@
+/* Askesis: training program builder and log. Data stays in this browser. */
+(function () {
+"use strict";
+const $ = (s, r) => (r || document).querySelector(s);
+const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
+function h(tag, attrs) {
+  const e = document.createElement(tag);
+  if (attrs) for (const k in attrs) {
+    const v = attrs[k];
+    if (v == null || v === false) continue;
+    if (k === "class") e.className = v;
+    else if (k === "text") e.textContent = v;
+    else if (k === "html") e.innerHTML = v;
+    else if (k.slice(0, 2) === "on") e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v === true ? "" : v);
+  }
+  for (let i = 2; i < arguments.length; i++) {
+    const kids = [arguments[i]].flat(Infinity);
+    for (const k of kids) { if (k == null || k === false) continue; e.append(k.nodeType ? k : document.createTextNode(String(k))); }
+  }
+  return e;
+}
+const pad = n => String(n).padStart(2, "0");
+const isISO = s => /^\d{4}-\d{2}-\d{2}$/.test(s || "");
+function dnum(s) { const a = s.split("-").map(Number); return Math.round(Date.UTC(a[0], a[1] - 1, a[2]) / 864e5); }
+function fromNum(n) { const d = new Date(n * 864e5); return d.getUTCFullYear() + "-" + pad(d.getUTCMonth() + 1) + "-" + pad(d.getUTCDate()); }
+function todayISO() { const d = new Date(); return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()); }
+const addDays = (s, n) => fromNum(dnum(s) + n);
+function fmt(s, o) { if (!isISO(s)) return ""; return new Date(dnum(s) * 864e5).toLocaleDateString(undefined, Object.assign({ weekday: "short", day: "numeric", month: "short", timeZone: "UTC" }, o || {})); }
+const fmtShort = s => fmt(s, { weekday: undefined });
+const fmtLong = s => fmt(s, { weekday: "long", month: "long" });
+const dow = s => new Date(dnum(s) * 864e5).getUTCDay();
+function parseTime(v) {
+  if (v == null) return null; v = String(v).trim(); if (!v) return null;
+  const p = v.split(/[:.]/).map(Number); if (p.some(isNaN)) return null;
+  if (p.length === 1) return p[0];
+  if (p.length === 2) return p[0] + p[1] / 60;
+  return p[0] * 60 + p[1] + p[2] / 60;
+}
+function fmtMin(m) { if (m == null || !isFinite(m)) return ""; const t = Math.round(m * 60), hh = Math.floor(t / 3600), mm = Math.floor(t % 3600 / 60), ss = t % 60; return hh ? hh + ":" + pad(mm) + ":" + pad(ss) : mm + ":" + pad(ss); }
+const num = v => { const x = parseFloat(String(v == null ? "" : v).replace(",", ".")); return isNaN(x) ? null : x; };
+const esc = v => String(v == null ? "" : v).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const uid = () => Date.now().toString(36).slice(-5) + Math.random().toString(36).slice(2, 6);
+const clone = x => JSON.parse(JSON.stringify(x));
+const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+const plural = (n, w, p) => n + " " + (n === 1 ? w : (p || w + "s"));
+const normT = v => String(v || "").replace(/\s+/g, " ").trim();
+
+/* ---------------- storage: one JSON document in this browser ---------------- */
+const LSK = "askesis_v1";
+const SET0 = { units: "kg", dist: "km", look: { mode: "auto", acc: "verdigris", icon: "phi" }, rest: 90, bar: 20, step: 2.5,
+  plates: [25, 20, 15, 10, 5, 2.5, 1.25], measures: ["Body weight", "Waist"], away: [] };
+function blankDB() { return { v: 1, prog: null, set: clone(SET0), logs: {}, rm: {}, rmsrc: {}, body: {}, moves: {}, extra: {}, own: {}, dates: {} }; }
+let DB = blankDB();
+function normDB(x) {
+  const d = blankDB();
+  if (!x || typeof x !== "object") return d;
+  ["logs", "rm", "rmsrc", "body", "moves", "extra", "own", "dates"].forEach(k => { if (x[k] && typeof x[k] === "object") d[k] = x[k]; });
+  d.set = Object.assign(clone(SET0), x.set || {});
+  d.set.look = Object.assign(clone(SET0.look), (x.set && x.set.look) || {});
+  if (!Array.isArray(d.set.away)) d.set.away = [];
+  if (!Array.isArray(d.set.measures)) d.set.measures = clone(SET0.measures);
+  if (!Array.isArray(d.set.plates)) d.set.plates = clone(SET0.plates);
+  d.prog = x.prog ? normProg(x.prog) : null;
+  return d;
+}
+let saveT = 0, storeOK = true;
+function load() {
+  try { const raw = localStorage.getItem(LSK); DB = normDB(raw ? JSON.parse(raw) : null); } catch (e) { DB = blankDB(); storeOK = false; }
+}
+function saveNow() {
+  clearTimeout(saveT);
+  try { localStorage.setItem(LSK, JSON.stringify(DB)); storeOK = true; } catch (e) { storeOK = false; toast("This browser couldn't save. Export a backup from Setup now."); }
+}
+const save = () => { clearTimeout(saveT); saveT = setTimeout(saveNow, 250); };
+window.addEventListener("pagehide", saveNow);
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") saveNow(); });
+if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+const U = () => DB.set.units === "lb" ? "lb" : "kg";
+const DU = () => DB.set.dist === "mi" ? "mi" : "km";
+
+/* ---------------- program model ----------------
+   prog = { id, name, note, start, loop, phases: [phase] }
+   phase = { id, name, len (days per cycle), reps (cycles), days: [day], over: { cycle: { day index: day } } }
+   day = { rest, label, sessions: [session] }; session = { id, title, type, notes, items: [item] }
+   Item fields that take one value per cycle accept a list: "8, 9, 10" means cycle 1 = 8, cycle 2 = 9, cycle 3 on = 10. */
+const TYPES = [["strength", "S", "Strength"], ["run", "R", "Run"], ["ruck", "P", "Ruck / pack"], ["swim", "W", "Swim"], ["cond", "C", "Conditioning"], ["mob", "M", "Mobility"], ["other", "O", "Other"]];
+const typeOf = k => TYPES.find(t => t[0] === k) || TYPES[TYPES.length - 1];
+const ITEM_TYPES = [["lift", "Lift (sets and reps)"], ["cardio", "Run, ruck, swim, ride"], ["list", "Circuit or exercise list"], ["fields", "Things to log"], ["ticks", "Tick boxes"], ["note", "Note"]];
+function newItem(type) {
+  const id = uid();
+  switch (type) {
+    case "lift": return { id, type, name: "", sets: "3", reps: "8", mode: "kg", load: "", rule: "none", inc: "", rest: "", hold: false };
+    case "cardio": return { id, type, name: "Run", desc: "", dist: "", time: "", load: "", hold: false };
+    case "list": return { id, type, name: "Circuit", rounds: "3", rest: "", rows: [{ name: "", reps: "", load: "" }], hold: false };
+    case "fields": return { id, type, labels: ["Time", "Notes"] };
+    case "ticks": return { id, type, label: "Rounds", n: "4", hold: false };
+    default: return { id, type: "note", text: "" };
+  }
+}
+const newSession = (title, type) => ({ id: uid(), title: title || "Session", type: type || "strength", notes: "", items: [] });
+const restDay = () => ({ rest: true, label: "", sessions: [] });
+function normItem(it) {
+  const base = newItem(ITEM_TYPES.some(t => t[0] === (it && it.type)) ? it.type : "note");
+  const o = Object.assign(base, it || {});
+  if (!o.id) o.id = uid();
+  if (o.type === "list") o.rows = (Array.isArray(o.rows) ? o.rows : []).map(r => ({ name: String(r.name || ""), reps: String(r.reps || ""), load: String(r.load || "") }));
+  if (o.type === "fields") o.labels = (Array.isArray(o.labels) ? o.labels : []).map(String);
+  ["sets", "reps", "load", "inc", "rest", "dist", "time", "rounds", "n"].forEach(k => { if (o[k] != null && typeof o[k] !== "string") o[k] = String(o[k]); });
+  return o;
+}
+function normDay(d) {
+  const o = { rest: !!(d && d.rest), label: String((d && d.label) || ""), sessions: [] };
+  if (d && Array.isArray(d.sessions)) o.sessions = d.sessions.map(s => ({ id: s.id || uid(), title: String(s.title || "Session"), type: typeOf(s.type)[0], notes: String(s.notes || ""), items: (s.items || []).map(normItem) }));
+  if (o.sessions.length) o.rest = false;
+  return o;
+}
+function normProg(p) {
+  const o = { id: p.id || uid(), name: String(p.name || "My program"), note: String(p.note || ""), start: isISO(p.start) ? p.start : "", loop: !!p.loop, phases: [] };
+  (Array.isArray(p.phases) ? p.phases : []).forEach(ph => {
+    const len = clamp(parseInt(ph.len, 10) || 7, 1, 42), reps = clamp(parseInt(ph.reps, 10) || 1, 1, 104);
+    const days = []; for (let i = 0; i < len; i++) days.push(normDay(ph.days && ph.days[i]));
+    const over = {};
+    Object.keys(ph.over || {}).forEach(k => { const m = ph.over[k]; if (!m) return; Object.keys(m).forEach(t => { if (+t < len && +k < reps) { over[k] = over[k] || {}; over[k][t] = normDay(m[t]); } }); });
+    o.phases.push({ id: ph.id || uid(), name: String(ph.name || "Phase " + (o.phases.length + 1)), len, reps, days, over });
+  });
+  if (!o.phases.length) o.phases.push({ id: uid(), name: "Phase 1", len: 7, reps: 4, days: Array.from({ length: 7 }, restDay), over: {} });
+  return o;
+}
+// per-cycle values: "8, 9, 10" -> cycle k picks its entry; the last one carries on
+function cyc(v, k) {
+  const s = String(v == null ? "" : v);
+  if (s.indexOf(",") < 0) return s.trim();
+  const a = s.split(",").map(x => x.trim());
+  return a[Math.min(k, a.length - 1)];
+}
+const multi = v => String(v || "").indexOf(",") >= 0;
+
+/* ---------------- schedule ---------------- */
+const progLen = () => DB.prog ? DB.prog.phases.reduce((a, ph) => a + ph.len * ph.reps, 0) : 0;
+// cycle instance at a date: { ph, pi, k, lap, key, start, len, idx }
+function instAt(date) {
+  const P = DB.prog; if (!P || !isISO(P.start) || !isISO(date)) return null;
+  let off = dnum(date) - dnum(P.start);
+  if (off < 0) return { before: true, days: -off };
+  const total = progLen(); let lap = 0;
+  if (off >= total) { if (!P.loop) return { after: true }; lap = Math.floor(off / total); off = off % total; }
+  let acc = 0, idx = 0;
+  for (let pi = 0; pi < P.phases.length; pi++) {
+    const ph = P.phases[pi], span = ph.len * ph.reps;
+    if (off < acc + span) {
+      const k = Math.floor((off - acc) / ph.len), d = (off - acc) % ph.len;
+      return { inst: mkInst(pi, k, lap, addDays(date, -d), idx + k), d };
+    }
+    acc += span; idx += ph.reps;
+  }
+  return null;
+}
+function mkInst(pi, k, lap, start, idx) { const ph = DB.prog.phases[pi]; return { ph, pi, k, lap, start, len: ph.len, idx, key: ph.id + "." + k + (lap ? "~" + lap : "") }; }
+function allInsts(lap) {
+  const P = DB.prog, out = []; if (!P) return out;
+  let day = 0, idx = 0;
+  P.phases.forEach((ph, pi) => { for (let k = 0; k < ph.reps; k++) { out.push(mkInst(pi, k, lap || 0, isISO(P.start) ? addDays(P.start, (lap || 0) * progLen() + day) : "", idx++)); day += ph.len; } });
+  return out;
+}
+function instByKey(key) { const lap = /~(\d+)$/.exec(key), L = lap ? +lap[1] : 0; return allInsts(L).find(x => x.key === key) || null; }
+const ID = n => Array.from({ length: n }, (_, i) => i);
+function permOf(inst) {
+  const m = DB.moves[inst.key];
+  if (!Array.isArray(m) || m.length !== inst.len || ID(inst.len).some(i => m.indexOf(i) < 0)) return ID(inst.len);
+  return m;
+}
+const posOf = (inst, t) => permOf(inst).indexOf(t);
+function swapDays(inst, a, b) {
+  const m = permOf(inst).slice(), x = m[a]; m[a] = m[b]; m[b] = x;
+  if (m.every((v, i) => v === i)) delete DB.moves[inst.key]; else DB.moves[inst.key] = m;
+  save();
+}
+const dayDate = (inst, d) => inst.start ? addDays(inst.start, d) : "";
+// the day plan for template day t of a cycle: a date-only edit, then a this-cycle edit, then the phase day
+function dayPlan(inst, t, date) {
+  if (date && DB.dates[date]) return { day: normDay(DB.dates[date]), src: "date" };
+  const o = inst.ph.over[inst.k]; if (o && o[t]) return { day: o[t], src: "cycle" };
+  return { day: inst.ph.days[t], src: "phase" };
+}
+const awayOf = date => isISO(date) ? (DB.set.away || []).find(a => date >= a.from && date <= a.to) || null : null;
+const extrasOf = inst => Array.isArray(DB.extra[inst.key]) ? DB.extra[inst.key] : [];
+// everything on position d of a cycle: its sessions (minus any pulled onto another day) and any second sessions placed here
+function resolveDay(inst, d) {
+  const t = permOf(inst)[d], date = dayDate(inst, d), dp = dayPlan(inst, t, date), X = extrasOf(inst);
+  const pulled = X.filter(e => e.t === t && e.sid), keyOf = sid => dp.src === "date" ? "@" + date + "." + sid : inst.key + "." + t + "." + sid;
+  const occ = dp.day.sessions.filter(s => !pulled.some(e => e.sid === s.id)).map(s => ({ key: keyOf(s.id), s, inst, t, d, date, src: dp.src }));
+  const extra = X.filter(e => e.at === d).map(e => {
+    if (e.own) { const s = DB.own[e.own]; return s ? { key: "X" + e.own, s: normDay({ sessions: [s] }).sessions[0], inst, t: null, d, date, extra: true, own: e.own } : null; }
+    const sp = dayPlan(inst, e.t, dayDate(inst, posOf(inst, e.t))), s = sp.day.sessions.find(z => z.id === e.sid);
+    return s ? { key: (sp.src === "date" ? "@" + dayDate(inst, posOf(inst, e.t)) + "." + s.id : inst.key + "." + e.t + "." + s.id), s, inst, t: e.t, d, date, extra: true, from: posOf(inst, e.t) } : null;
+  }).filter(Boolean);
+  return { inst, d, t, date, day: dp.day, src: dp.src, rest: !occ.length && (dp.day.rest || !dp.day.sessions.length || pulled.length > 0), pulled: pulled.length, occ, extra, all: occ.concat(extra), moved: t !== d };
+}
+function dayAt(date) { const r = instAt(date); return r && r.inst ? resolveDay(r.inst, r.d) : r; }
+
+/* ---------------- steps: hold on a miss ----------------
+   An item with "hold" takes its per-cycle values from the step after the last cycle you completed it, not from the calendar. */
+function stepOf(occ, item) {
+  if (!item || !item.hold || occ.extra && occ.own || occ.t == null) return occ.inst ? occ.inst.k : 0;
+  const inst = occ.inst, lapS = inst.lap ? "~" + inst.lap : "";
+  let last = -1;
+  for (let k2 = 0; k2 <= inst.k; k2++) {
+    const key = inst.ph.id + "." + k2 + lapS + "." + occ.t + "." + occ.s.id, doc = DB.logs[key];
+    const lvl = (doc && doc.asW) ? k2 : Math.min(k2, last + 1);
+    if (k2 === inst.k) return lvl;
+    if (doc && doc.done) last = Math.max(last, lvl);
+  }
+  return inst.k;
+}
+const heldBack = occ => occ.s.items.some(it => it.hold && stepOf(occ, it) < occ.inst.k);
+
+/* ---------------- logs ---------------- */
+function logOf(occ, create) {
+  let d = DB.logs[occ.key];
+  if (!d && create) { d = DB.logs[occ.key] = { key: occ.key, date: occ.date || todayISO(), title: occ.s.title, type: occ.s.type, done: false, notes: "", v: {} }; }
+  return d || null;
+}
+function setLog(occ, fn) { const d = logOf(occ, true); if (occ.date) d.date = occ.date; d.title = occ.s.title; d.type = occ.s.type; fn(d); d.at = Date.now(); save(); return d; }
+const isDone = occ => !!(DB.logs[occ.key] && DB.logs[occ.key].done);
+const logsByDate = () => Object.values(DB.logs).filter(x => x && isISO(x.date)).sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : (a.at || 0) - (b.at || 0));
+
+/* ---------------- lifts: load table, 1RM, progression ---------------- */
+const RM_TABLE = [[1, 100], [2, 95], [3, 90], [5, 85], [8, 80], [10, 75], [12, 70], [15, 65]]; // SASR load-to-reps table
+function pctFor(r) {
+  if (r <= 1) return 100;
+  if (r > 15) return 100 / (1 + r / 30); // Epley past the table
+  for (let i = 1; i < RM_TABLE.length; i++) { const a = RM_TABLE[i - 1], b = RM_TABLE[i]; if (r <= b[0]) return a[1] + (b[1] - a[1]) * (r - a[0]) / (b[0] - a[0]); }
+  return 65;
+}
+const e1rm = (kg, r) => Math.round(kg / (pctFor(r) / 100) * 10) / 10;
+const stepKg = () => num(DB.set.step) || (U() === "lb" ? 5 : 2.5);
+const roundKg = x => Math.round(x / stepKg()) * stepKg();
+const fmtKg = x => x == null ? "" : String(Math.round(x * 100) / 100);
+function pctRange(s) { const m = String(s || "").match(/(\d+(?:\.\d+)?)(?:\s*-\s*(\d+(?:\.\d+)?))?/); return m ? [+m[1], +(m[2] || m[1])] : null; }
+function repRange(s) { const m = String(s || "").match(/(\d+)(?:\s*-\s*(\d+))?/); return m ? [+m[1], +(m[2] || m[1])] : null; }
+const liftKey = n => normT(n).toLowerCase();
+// last logged sets for a lift name before this day
+function lastLift(name, occ) {
+  const k = liftKey(name); if (!k) return null;
+  const L = logsByDate().filter(x => x.key !== occ.key && (!occ.date || x.date < occ.date));
+  for (let i = L.length - 1; i >= 0; i--) {
+    const v = L[i].v || {};
+    for (const id in v) { const it = v[id]; if (it && it.lift && liftKey(it.name) === k && (it.sets || []).some(s => num(s.kg) > 0)) return { log: L[i], val: it }; }
+  }
+  return null;
+}
+const workKg = val => Math.max.apply(null, (val.sets || []).map(s => num(s.kg) || 0));
+// what to lift today and why
+function liftPlan(occ, it) {
+  const k = stepOf(occ, it), sets = clamp(parseInt(cyc(it.sets, k), 10) || 3, 1, 20), repsS = cyc(it.reps, k), rr = repRange(repsS);
+  const out = { sets, reps: repsS, rr, kg: null, why: "", pct: null, step: k };
+  const prev = lastLift(it.name, occ), inc = num(it.inc) || stepKg();
+  if (it.mode === "pct") {
+    const pr = pctRange(cyc(it.load, k)); out.pct = pr;
+    const mid = pr ? (pr[0] + pr[1]) / 2 : null, rm = num(DB.rm[liftKey(it.name)]);
+    // a 1RM that differs from the one the last session was planned from wins; otherwise carry on from what you lifted
+    const rmNew = !!(rm && prev && prev.val.pct && prev.val.rm0 != null && Math.abs(prev.val.rm0 - rm) > 1e-9);
+    if (prev && mid && prev.val.pct && !rmNew) {
+      const pm = (prev.val.pct[0] + prev.val.pct[1]) / 2, w = workKg(prev.val);
+      out.kg = pm === mid ? w : roundKg(w * mid / pm);
+      out.why = (pm === mid ? "Same as " : "Scaled from ") + fmtKg(w) + " " + U() + " on " + fmtShort(prev.log.date) + (pm === mid ? "" : " (" + prev.val.pct.join("-") + "% then, " + pr.join("-") + "% now)");
+    } else if (rm && mid) { out.kg = roundKg(rm * mid / 100); out.why = mid + "% of your " + (rmNew ? "new " : "") + "1RM (" + fmtKg(rm) + " " + U() + ")"; }
+    else if (prev) { out.kg = workKg(prev.val); out.why = "Last time: " + fmtKg(out.kg) + " " + U(); }
+    else out.why = pr ? "No 1RM yet. Enter it below, or log a set and Askesis works one out." : "";
+    return out;
+  }
+  const base = it.mode === "kg" ? num(cyc(it.load, k)) : null;
+  if (!prev) { out.kg = base; out.why = base != null ? "Program weight" : "First time: pick a weight you can do with good form"; return out; }
+  const w = workKg(prev.val), done = (prev.val.sets || []).filter(s => s.ok || num(s.reps) != null);
+  const repsDone = done.map(s => num(s.reps) || 0), tgt = prev.val.rr || rr;
+  if (it.rule === "linear") {
+    const hit = done.length >= (prev.val.n || done.length) && tgt && repsDone.every(r => r >= tgt[0]);
+    out.kg = hit ? roundKg(w + inc) : w; out.why = hit ? "Up " + fmtKg(inc) + ": you made every rep last time (" + fmtShort(prev.log.date) + ")" : "Same as last time: not every rep was made on " + fmtShort(prev.log.date);
+  } else if (it.rule === "double") {
+    const top = tgt ? tgt[1] : null, hit = done.length >= (prev.val.n || done.length) && top && repsDone.every(r => r >= top);
+    out.kg = hit ? roundKg(w + inc) : w; out.why = hit ? "Up " + fmtKg(inc) + ": every set reached " + top + " reps last time" : "Same weight: build every set to " + (top || "the top of the range") + " reps first";
+  } else if (base != null && base !== w && multi(it.load)) { out.kg = base; out.why = "Program weight for this cycle"; }
+  else { out.kg = w; out.why = "Same as " + fmtShort(prev.log.date); }
+  return out;
+}
+function saveRM(name, e, kg, reps, date) {
+  const k = liftKey(name), cur = num(DB.rm[k]);
+  if (!cur || (e > cur && e <= cur * 1.3)) { DB.rm[k] = e; DB.rmsrc[k] = { kg, reps, date }; save(); return "saved"; }
+  return e > cur ? "high" : "low";
+}
+
+/* ---------------- charts ---------------- */
+function niceTicks(lo, hi, n) {
+  const span = hi - lo, step0 = span / n, mag = Math.pow(10, Math.floor(Math.log10(step0))), r = step0 / mag;
+  const step = (r < 1.5 ? 1 : r < 3 ? 2 : r < 7 ? 5 : 10) * mag, out = [];
+  for (let t = Math.ceil(lo / step) * step; t <= hi + 1e-9; t += step) out.push(+t.toFixed(6));
+  return out;
+}
+function lineChart(pts, o) {
+  const W = 340, H = 190, m = { l: 54, r: 16, t: 16, b: 28 };
+  const ys = pts.map(p => p.y).concat(o.ref != null ? [o.ref] : []);
+  let lo = Math.min.apply(null, ys), hi = Math.max.apply(null, ys);
+  if (lo === hi) { lo -= 1; hi += 1; }
+  const pd = (hi - lo) * 0.15; lo -= pd; hi += pd;
+  let ticks = niceTicks(lo, hi, 4);
+  if (o.int && ticks.length > 1 && ticks[1] - ticks[0] < 1) ticks = niceTicks(Math.floor(lo), Math.ceil(hi), Math.max(1, Math.ceil(hi) - Math.floor(lo)));
+  lo = Math.min(lo, ticks[0]); hi = Math.max(hi, ticks[ticks.length - 1]);
+  const X = i => m.l + (pts.length === 1 ? (W - m.l - m.r) / 2 : i * (W - m.l - m.r) / (pts.length - 1));
+  const Y = y => m.t + (hi - y) * (H - m.t - m.b) / (hi - lo);
+  const NS = "http://www.w3.org/2000/svg";
+  const s = (tag, a) => { const e = document.createElementNS(NS, tag); for (const k in a) e.setAttribute(k, a[k]); return e; };
+  const svg = s("svg", { viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": o.title });
+  ticks.forEach(t => {
+    svg.append(s("line", { x1: m.l, x2: W - m.r, y1: Y(t), y2: Y(t), class: "gl" }));
+    const tx = s("text", { x: m.l - 6, y: Y(t) + 4, "text-anchor": "end", class: "ax" }); tx.textContent = o.yfmt ? o.yfmt(t) : t; svg.append(tx);
+  });
+  if (o.ref != null) {
+    svg.append(s("line", { x1: m.l, x2: W - m.r, y1: Y(o.ref), y2: Y(o.ref), class: "rf" }));
+    const rt = s("text", { x: m.l + 4, y: Y(o.ref) - 5, "text-anchor": "start", class: "ax" }); rt.textContent = o.refLabel; svg.append(rt);
+  }
+  const lbl = (i, a) => { const t = s("text", { x: X(i), y: H - 8, "text-anchor": a, class: "ax" }); t.textContent = pts[i].x; svg.append(t); };
+  lbl(0, pts.length === 1 ? "middle" : "start"); if (pts.length > 1) lbl(pts.length - 1, "end");
+  if (pts.length > 1) svg.append(s("path", { d: pts.map((p, i) => (i ? "L" : "M") + X(i).toFixed(1) + " " + Y(p.y).toFixed(1)).join(" "), class: "ln" }));
+  pts.forEach((p, i) => svg.append(s("circle", { cx: X(i), cy: Y(p.y), r: 4, class: "dt" })));
+  const last = pts[pts.length - 1], lt = s("text", { x: X(pts.length - 1) - 6, y: Y(last.y) - 9, "text-anchor": pts.length > 1 ? "end" : "middle", class: "lb" });
+  lt.textContent = o.yfmt ? o.yfmt(last.y) : last.y; svg.append(lt);
+  const xh = s("line", { x1: 0, x2: 0, y1: m.t, y2: H - m.b, class: "xh", visibility: "hidden" }); svg.append(xh);
+  const wrap = h("div", { class: "chart" }); wrap.append(svg);
+  const tip = h("div", { class: "tip hidden" }); wrap.append(tip);
+  const pick = ev => {
+    const r = svg.getBoundingClientRect(), x = (ev.clientX - r.left) * W / r.width;
+    let bi = 0, bd = 1e9; pts.forEach((p, i) => { const dd = Math.abs(X(i) - x); if (dd < bd) { bd = dd; bi = i; } });
+    const p = pts[bi]; xh.setAttribute("x1", X(bi)); xh.setAttribute("x2", X(bi)); xh.setAttribute("visibility", "visible");
+    tip.innerHTML = ""; tip.append(h("b", { text: o.yfmt ? o.yfmt(p.y) : String(p.y) }), h("span", { text: p.x + (p.sub ? ", " + p.sub : "") }));
+    tip.classList.remove("hidden");
+    const px = X(bi) * r.width / W, w = tip.offsetWidth;
+    tip.style.left = Math.max(0, Math.min(r.width - w, px - w / 2)) + "px"; tip.style.top = "0px";
+  };
+  svg.addEventListener("pointermove", pick); svg.addEventListener("pointerdown", pick);
+  svg.addEventListener("pointerleave", ev => { if (ev.pointerType === "mouse") { tip.classList.add("hidden"); xh.setAttribute("visibility", "hidden"); } });
+  const tbl = h("details", null, h("summary", { class: "small", text: "Values" }), h("table", { class: "bm" }, pts.map(p => h("tr", null, h("td", { text: p.x + (p.sub ? ", " + p.sub : "") }), h("td", { text: o.yfmt ? o.yfmt(p.y) : String(p.y) })))));
+  return h("div", { class: "card stack" }, h("div", null, h("h2", { text: o.title }), o.sub ? h("div", { class: "small", text: o.sub }) : null), wrap, tbl);
+}
+function barChart(pts, o) {
+  const W = 340, H = 170, m = { l: 40, r: 10, t: 14, b: 26 };
+  const hi = o.max || Math.max.apply(null, pts.map(p => p.y)) || 1, ints = pts.every(p => Number.isInteger(p.y)), ticks = niceTicks(0, hi, ints ? Math.max(1, Math.min(4, hi)) : 4);
+  const pw = W - m.l - m.r, slot = pw / pts.length, bw = Math.max(3, Math.min(22, slot - 2));
+  const X = i => m.l + i * slot + (slot - bw) / 2, Y = y => m.t + (hi - y) * (H - m.t - m.b) / hi, base = Y(0);
+  const NS = "http://www.w3.org/2000/svg";
+  const s = (tag, a) => { const e = document.createElementNS(NS, tag); for (const k in a) e.setAttribute(k, a[k]); return e; };
+  const svg = s("svg", { viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": o.title });
+  ticks.forEach(t => {
+    svg.append(s("line", { x1: m.l, x2: W - m.r, y1: Y(t), y2: Y(t), class: "gl" }));
+    const tx = s("text", { x: m.l - 6, y: Y(t) + 4, "text-anchor": "end", class: "ax" }); tx.textContent = o.yfmt ? o.yfmt(t) : t; svg.append(tx);
+  });
+  const bars = pts.map((p, i) => {
+    const x = X(i), y = Y(p.y), r = Math.min(4, bw / 2, base - y);
+    const d = p.y <= 0 ? "" : "M" + x + " " + base + "V" + (y + r) + "Q" + x + " " + y + " " + (x + r) + " " + y + "H" + (x + bw - r) + "Q" + (x + bw) + " " + y + " " + (x + bw) + " " + (y + r) + "V" + base + "Z";
+    const b = s("path", { d, class: "br" }); svg.append(b); return b;
+  });
+  const lab = (i, a) => { const t = s("text", { x: X(i) + bw / 2, y: H - 8, "text-anchor": a, class: "ax" }); t.textContent = pts[i].x; svg.append(t); };
+  lab(0, pts.length === 1 ? "middle" : "start"); if (pts.length > 1) lab(pts.length - 1, "end");
+  const wrap = h("div", { class: "chart" }); wrap.append(svg);
+  const tip = h("div", { class: "tip hidden" }); wrap.append(tip);
+  const pick = ev => {
+    const r = svg.getBoundingClientRect(), x = (ev.clientX - r.left) * W / r.width;
+    const bi = Math.max(0, Math.min(pts.length - 1, Math.floor((x - m.l) / slot))), p = pts[bi];
+    bars.forEach((b, i) => b.classList.toggle("hi", i === bi));
+    tip.innerHTML = ""; tip.append(h("b", { text: o.yfmt ? o.yfmt(p.y) : String(p.y) }), h("span", { text: p.x + (p.sub ? ", " + p.sub : "") }));
+    tip.classList.remove("hidden");
+    const px = (X(bi) + bw / 2) * r.width / W, w = tip.offsetWidth;
+    tip.style.left = Math.max(0, Math.min(r.width - w, px - w / 2)) + "px"; tip.style.top = "0px";
+  };
+  svg.addEventListener("pointermove", pick); svg.addEventListener("pointerdown", pick);
+  svg.addEventListener("pointerleave", ev => { if (ev.pointerType === "mouse") { tip.classList.add("hidden"); bars.forEach(b => b.classList.remove("hi")); } });
+  const tbl = h("details", null, h("summary", { class: "small", text: "Values" }), h("table", { class: "bm" }, pts.map(p => h("tr", null, h("td", { text: p.x + (p.sub ? ", " + p.sub : "") }), h("td", { text: o.yfmt ? o.yfmt(p.y) : String(p.y) })))));
+  return h("div", { class: "card stack" }, h("div", null, h("h2", { text: o.title }), o.sub ? h("div", { class: "small", text: o.sub }) : null), wrap, tbl);
+}
+function emptyChart(title, msg) { return h("div", { class: "card stack" }, h("h2", { text: title }), h("div", { class: "empty", text: msg })); }
+
+/* ---------------- small UI pieces ---------------- */
+let toastT = 0;
+function toast(msg) {
+  let t = $("#toast"); if (!t) { t = h("div", { id: "toast", role: "status", "aria-live": "polite" }); document.body.append(t); }
+  t.textContent = msg; t.classList.add("on"); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove("on"), 3200);
+}
+const mark = (type, extra) => { const t = typeOf(type); return h("span", { class: "mk " + (extra || ""), style: "--kc:var(--t-" + t[0] + ")", title: t[2], text: t[1] }); };
+function field(label, input, hint) { return h("label", { class: "f" }, h("span", { class: "fl", text: label }), input, hint ? h("span", { class: "small", text: hint }) : null); }
+function inp(value, onInput, o) {
+  o = o || {};
+  const i = h("input", { class: "in" + (o.cls ? " " + o.cls : ""), value: value == null ? "" : value, placeholder: o.ph || "", inputmode: o.im || null, type: o.type || null, autocomplete: "off", "aria-label": o.label || null, enterkeyhint: "done" });
+  i.addEventListener("input", () => onInput(i.value, i));
+  return i;
+}
+function area(value, onInput, ph, rows) { const t = h("textarea", { class: "in", rows: String(rows || 3), placeholder: ph || "" }); t.value = value || ""; t.addEventListener("input", () => onInput(t.value)); return t; }
+function seg(options, cur, onPick, label) {
+  return h("div", { class: "seg", role: "group", "aria-label": label || null }, options.map(([k, l]) => h("button", { type: "button", "aria-pressed": String(cur === k), onclick: () => onPick(k) }, l)));
+}
+function twoTap(label, armed, fn, cls) {
+  let on = false;
+  const b = h("button", { type: "button", class: cls || "btn ghost danger" }, label);
+  b.addEventListener("click", () => { if (!on) { on = true; b.textContent = armed; setTimeout(() => { on = false; b.textContent = label; }, 4000); return; } fn(); });
+  return b;
+}
+
+/* ---------------- look: light/dark and accent ---------------- */
+// [name, light, dark]; contrast checked against white text (light) and #0E1A17 text (dark), and against the page background
+const ACC = { verdigris: ["Verdigris", "#2D6B5F", "#73B8A8"], bronze: ["Bronze", "#7A5A26", "#D3B072"], lapis: ["Lapis", "#2B4C7E", "#93B3E3"],
+  porphyry: ["Porphyry", "#6B2D3C", "#E5A0B0"], iron: ["Iron", "#3A4246", "#C3CACC"], olive: ["Olive", "#4A582B", "#B2C482"] };
+let lookSig = "";
+function applyLook() {
+  const L = DB.set.look, a = ACC[L.acc] || ACC.verdigris, sig = JSON.stringify(L);
+  if (sig === lookSig) return; lookSig = sig;
+  const r = document.documentElement;
+  if (L.mode === "light" || L.mode === "dark") r.setAttribute("data-theme", L.mode); else r.removeAttribute("data-theme");
+  const lt = "--acc:" + a[1] + ";--acc-ink:#ffffff;--series:" + a[1] + ";", dk = "--acc:" + a[2] + ";--acc-ink:#0E1A17;--series:" + a[2] + ";";
+  let st = $("#lookcss"); if (!st) { st = h("style", { id: "lookcss" }); document.head.append(st); }
+  st.textContent = ":root{" + lt + "}@media (prefers-color-scheme: dark){:root:not([data-theme=\"light\"]){" + dk + "}}:root[data-theme=\"dark\"]{" + dk + "}";
+  $$('meta[name="theme-color"]').forEach(m => m.setAttribute("content", L.mode === "dark" ? "#121618" : L.mode === "light" ? "#E8EAE5" : (/dark/.test(m.getAttribute("media") || "") ? "#121618" : "#E8EAE5")));
+  applyIcon();
+}
+
+/* ---------------- app icon (home screen) ---------------- */
+const ICONK = "askesis_icon";
+const ICONS = [["phi", "Phi"], ["column", "Column"], ["initial", "Initial"]];
+let iconImg = null, iconSig = "";
+const iconSrc = () => { try { return localStorage.getItem(ICONK) || ""; } catch (e) { return ""; } };
+function drawIcon(design, size, mask, bg) {
+  const c = document.createElement("canvas"); c.width = c.height = size;
+  const g = c.getContext("2d"); g.fillStyle = bg; g.fillRect(0, 0, size, size);
+  if (design === "custom" && iconImg) { g.drawImage(iconImg, 0, 0, size, size); return c; }
+  g.save(); g.translate(size / 2, size / 2); const k = (mask ? 0.78 : 1) * size / 512; g.scale(k, k); g.translate(-256, -256);
+  const fg = "#F3F1EA";
+  g.fillStyle = fg; g.strokeStyle = fg;
+  if (design === "column") {
+    g.fillRect(150, 110, 212, 34); g.fillRect(176, 144, 160, 18); // abacus, echinus
+    for (let i = 0; i < 4; i++) g.fillRect(190 + i * 36, 172, 24, 214); // fluted shaft
+    g.fillRect(166, 392, 180, 20); g.fillRect(146, 412, 220, 26);
+  } else if (design === "initial") {
+    g.font = "330px Marcellus, 'Times New Roman', serif"; g.textAlign = "center"; g.textBaseline = "alphabetic"; g.fillText("A", 256, 372);
+  } else {
+    g.lineWidth = 34; g.beginPath(); g.ellipse(256, 256, 128, 104, 0, 0, Math.PI * 2); g.stroke();
+    g.fillRect(239, 84, 34, 344); g.fillRect(205, 84, 102, 22); g.fillRect(205, 406, 102, 22);
+  }
+  g.restore();
+  return c;
+}
+function setLink(rel, href, extra) {
+  let l = document.querySelector('link[rel="' + rel + '"]');
+  if (!l) { l = document.createElement("link"); l.rel = rel; document.head.appendChild(l); }
+  if (extra) Object.keys(extra).forEach(k => l.setAttribute(k, extra[k]));
+  l.href = href;
+}
+function applyIcon() {
+  const L = DB.set.look, src = L.icon === "custom" ? iconSrc() : "", design = L.icon === "custom" && !src ? "phi" : (L.icon || "phi");
+  const sig = design + "|" + L.acc + "|" + src.length + src.slice(-24);
+  if (sig === iconSig) return;
+  if (design === "custom" && iconImg && iconImg.src !== src) iconImg = null;
+  if (design === "custom" && !iconImg) { const im = new Image(); im.onload = () => { iconImg = im; iconSig = ""; applyIcon(); }; im.src = src; return; }
+  iconSig = sig;
+  if (design === "phi" && (L.acc || "verdigris") === "verdigris") { setLink("apple-touch-icon", "icons/icon-180.png"); setLink("icon", "icons/icon-192.png", { type: "image/png" }); setLink("manifest", "manifest.webmanifest"); return; }
+  const go = () => {
+    const bg = (ACC[L.acc] || ACC.verdigris)[1], png = (n, m) => drawIcon(design, n, m, bg).toDataURL("image/png"), base = new URL("./", location.href).href;
+    setLink("apple-touch-icon", png(180, false)); setLink("icon", png(192, false), { type: "image/png" });
+    const man = { name: "Askesis", short_name: "Askesis", id: base, start_url: base, scope: base, display: "standalone", orientation: "portrait", background_color: "#E8EAE5", theme_color: bg,
+      icons: [{ src: png(192, false), sizes: "192x192", type: "image/png" }, { src: png(512, false), sizes: "512x512", type: "image/png" }, { src: png(512, true), sizes: "512x512", type: "image/png", purpose: "maskable" }] };
+    setLink("manifest", "data:application/manifest+json;charset=utf-8," + encodeURIComponent(JSON.stringify(man)));
+  };
+  if (design === "initial" && document.fonts && document.fonts.load) document.fonts.load("100px Marcellus").then(go, go); else go();
+}
+
+/* ---------------- rest timer ---------------- */
+let TMR = null, tmrI = 0, audio = null;
+function beep() {
+  try {
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    [0, 0.25, 0.5].forEach(t => { const o = audio.createOscillator(), gn = audio.createGain(); o.frequency.value = 880; o.connect(gn); gn.connect(audio.destination); gn.gain.setValueAtTime(0.25, audio.currentTime + t); gn.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + t + 0.2); o.start(audio.currentTime + t); o.stop(audio.currentTime + t + 0.21); });
+  } catch (e) { /* no audio */ }
+  if (navigator.vibrate) navigator.vibrate([250, 120, 250]);
+}
+function startTimer(sec, label) {
+  sec = Math.round(sec); if (!(sec > 0)) return;
+  try { audio = audio || new (window.AudioContext || window.webkitAudioContext)(); if (audio.state === "suspended") audio.resume(); } catch (e) { /* no audio */ }
+  TMR = { end: Date.now() + sec * 1000, total: sec, label: label || "Rest" }; tickTimer(); clearInterval(tmrI); tmrI = setInterval(tickTimer, 250);
+}
+function stopTimer() { TMR = null; clearInterval(tmrI); const b = $("#timer"); if (b) b.classList.add("hidden"); document.body.classList.remove("timing"); }
+function tickTimer() {
+  const b = $("#timer"); if (!b || !TMR) return;
+  const left = Math.max(0, Math.ceil((TMR.end - Date.now()) / 1000));
+  b.classList.remove("hidden"); document.body.classList.add("timing");
+  $(".tt", b).textContent = left ? TMR.label + " " + Math.floor(left / 60) + ":" + pad(left % 60) : "Rest done: next set";
+  $(".tbar i", b).style.width = (100 * (1 - left / TMR.total)) + "%";
+  b.classList.toggle("done", !left);
+  if (!left && !TMR.rang) { TMR.rang = true; beep(); setTimeout(() => { if (TMR && TMR.rang) stopTimer(); }, 6000); }
+}
+
+/* ---------------- plate maths ---------------- */
+function platesFor(kg) {
+  const bar = num(DB.set.bar) || 0, plates = (DB.set.plates || []).map(Number).filter(x => x > 0).sort((a, b) => b - a);
+  let side = (kg - bar) / 2; if (side < 0) return null;
+  const out = [];
+  plates.forEach(p => { while (side >= p - 1e-9) { out.push(p); side -= p; } });
+  return { out, left: Math.round(side * 2 * 100) / 100 };
+}
+function platesText(kg) {
+  const r = platesFor(kg); if (!r) return "Less than the bar (" + fmtKg(num(DB.set.bar)) + " " + U() + ").";
+  if (!r.out.length) return "Just the bar.";
+  return "Each side: " + r.out.map(fmtKg).join(" + ") + (r.left ? ". " + fmtKg(r.left) + " " + U() + " short with your plates." : ".");
+}
+
+/* ---------------- state ---------------- */
+const ui = { tab: "today", sel: null, sub: null, b: null, flash: "", lift: null, pv: "kg", card: null, meas: null };
+const LOADED = /\d\s*(kg|lb)|\bkg\b|\blb\b|\bDB\b|\bKB\b|\bbar\b|belt|plate|vest|pack|weight/i;
+
+/* ---------------- cycle strip ---------------- */
+function renderStrip() {
+  const el = $("#strip"); el.innerHTML = "";
+  const date = ui.sel || todayISO(), r = (ui.tab === "today" && DB.prog) ? instAt(date) : null;
+  el.classList.toggle("hidden", !(r && r.inst));
+  if (!r || !r.inst) return;
+  const inst = r.inst, today = todayISO(), cells = h("div", { class: "cells", style: "grid-template-columns:repeat(" + Math.min(inst.len, 14) + ",minmax(0,1fr))" });
+  for (let p = 0; p < inst.len; p++) {
+    const rd = resolveDay(inst, p), s0 = rd.all[0], done = rd.all.length && rd.all.every(isDone), aw = awayOf(rd.date);
+    const lab = (aw ? "Away. " : "") + "Day " + (p + 1) + ", " + fmt(rd.date) + ": " + (s0 ? rd.all.map(o => o.s.title).join(" and ") + (done ? ", done" : "") : "rest");
+    cells.append(h("button", { type: "button", class: "sc" + (rd.date === today ? " now" : "") + (p === r.d ? " sel" : "") + (rd.extra.length ? " plus" : "") + (aw ? " away" : ""), "aria-label": lab, "aria-current": p === r.d ? "date" : null,
+      onclick: () => { ui.sel = rd.date; ui.sub = null; render(); window.scrollTo(0, 0); } },
+      h("span", { class: "c", text: inst.len > 10 ? String(p + 1) : "D" + (p + 1) }), h("span", { class: "dt", text: String(+rd.date.slice(8)) }),
+      s0 ? mark(s0.s.type, (done ? "on" : "") + (rd.moved ? " mv" : "")) : h("span", { class: "mk r", text: "R" })));
+  }
+  if (inst.len > 14) cells.style.gridTemplateColumns = "repeat(7,minmax(0,1fr))";
+  el.append(h("div", { class: "in2" }, h("div", { class: "sh" }, h("b", { text: inst.ph.name }), h("span", { text: "Cycle " + (inst.k + 1) + " of " + inst.ph.reps }), h("span", { text: fmtShort(inst.start) + " to " + fmtShort(addDays(inst.start, inst.len - 1)) })), cells));
+}
+
+/* ---------------- day view ---------------- */
+function viewDay(v) {
+  if (!DB.prog || ui.incoming) return viewWelcome(v);
+  const P = DB.prog;
+  if (!isISO(P.start)) { v.append(h("div", { class: "card stack" }, h("h2", { text: "Pick a start date" }), h("p", { class: "small", text: "Day 1 of your program lands on this date." }), startInput(), )); return; }
+  const date = ui.sel || todayISO(), r = instAt(date);
+  if (ui.flash) { v.append(h("div", { class: "banner good", role: "status", text: ui.flash })); ui.flash = ""; }
+  if (r && r.before) {
+    v.append(h("div", { class: "banner", text: P.name + " starts " + fmt(P.start, { year: "numeric" }) + ": " + plural(r.days, "day") + " to go. Here is day 1." }));
+    ui.sel = P.start; const rr = instAt(P.start); if (rr && rr.inst) v.append(dayBlock(resolveDay(rr.inst, rr.d)));
+    return;
+  }
+  if (!r || r.after) {
+    v.append(h("div", { class: "card stack" }, h("h1", { text: "Program complete" }), h("p", { text: "Every cycle of " + P.name + " is behind you as of " + fmt(addDays(P.start, progLen() - 1)) + "." }),
+      h("p", { class: "small", text: "Repeat it from the top, add another phase, or start a new program in the Program tab." }),
+      h("button", { class: "btn", type: "button", onclick: () => { P.loop = true; save(); render(); } }, "Repeat the program"),
+      h("button", { class: "btn ghost", type: "button", onclick: () => go("build") }, "Open the program"), navRow(date)));
+    return;
+  }
+  v.append(dayBlock(resolveDay(r.inst, r.d)));
+}
+function dayBlock(rd) {
+  const inst = rd.inst, el = h("section", { class: "stack", "aria-label": "Day" }), aw = awayOf(rd.date), lab = rd.day.label;
+  el.append(h("div", { class: "dayhead" }, h("div", { class: "when", text: fmtLong(rd.date) + (rd.date === todayISO() ? ", today" : "") }),
+    h("h1", { text: rd.all.length ? (rd.all.length > 1 ? plural(rd.all.length, "session") : rd.all[0].s.title) : "Rest" }),
+    h("div", { class: "where" }, h("span", { text: inst.ph.name }), h("span", { text: "Cycle " + (inst.k + 1) + "/" + inst.ph.reps }), h("span", { text: "Day " + (rd.d + 1) + "/" + inst.len }), lab ? h("span", { text: lab }) : null)));
+  if (aw) el.append(h("div", { class: "banner away" }, h("b", { text: "Away: " + (aw.label || "away") }), " (" + fmtShort(aw.from) + " to " + fmtShort(aw.to) + "). " + (rd.all.length ? "Log what you did instead; the plan stays underneath." : "")));
+  if (rd.src === "date") el.append(h("div", { class: "banner" }, "You changed this date only. ", h("button", { type: "button", class: "lnk", onclick: () => { delete DB.dates[rd.date]; save(); ui.flash = "This date is back to the program."; render(); } }, "Put it back")));
+  else if (rd.src === "cycle") el.append(h("div", { class: "banner", text: "This day has its own plan in cycle " + (inst.k + 1) + "." }));
+  if (rd.moved) el.append(h("div", { class: "banner", text: "Moved here from day " + (rd.t + 1) + "." }));
+  if (rd.pulled && !rd.occ.length) el.append(h("div", { class: "banner", text: "This day's session moved onto another day as a second session. The day is free." }));
+  if (!rd.all.length) el.append(restCard(rd));
+  rd.all.forEach((o, i) => el.append(sessionCard(o, i, rd)));
+  el.append(changeCard(rd), navRow(rd.date));
+  return el;
+}
+function restCard(rd) {
+  const key = "day:" + rd.date, doc = DB.logs[key];
+  const occ = { key, s: { title: "Rest", type: "other", items: [] }, date: rd.date, inst: rd.inst };
+  return h("div", { class: "card stack" }, h("p", { text: rd.day.label ? rd.day.label + ". No training planned." : "No training planned." }),
+    field("Notes", area(doc && doc.notes, v => setLog(occ, d => { d.notes = v; d.rest = true; }), "Sleep, soreness, recovery you did", 2)));
+}
+function navRow(date) {
+  const b = (lab, d, aria) => h("button", { type: "button", class: "btn ghost", "aria-label": aria, onclick: () => { ui.sel = d; ui.sub = null; render(); window.scrollTo(0, 0); } }, lab);
+  return h("div", { class: "nav3" }, b("‹ Prev", addDays(date, -1), "Previous day"), b("Today", todayISO(), "Go to today"), b("Next ›", addDays(date, 1), "Next day"));
+}
+function startInput() {
+  const i = h("input", { class: "in", type: "date", value: DB.prog.start || todayISO() });
+  return h("div", { class: "row" }, i, h("button", { class: "btn", type: "button", onclick: () => { if (!isISO(i.value)) return; DB.prog.start = i.value; save(); render(); } }, "Set start date"));
+}
+
+/* ---------------- session card ---------------- */
+function sessionCard(occ, i, rd) {
+  const s = occ.s, t = typeOf(s.type), log = DB.logs[occ.key], el = h("div", { class: "card stack sess", style: "--kc:var(--t-" + t[0] + ")" });
+  const head = h("div", { class: "sh2" }, h("div", null, rd.all.length > 1 ? h("h2", { text: s.title }) : null, h("div", { class: "ty", text: t[2] + (rd.all.length > 1 ? ", session " + (i + 1) + " of " + rd.all.length : "") })), mark(s.type, isDone(occ) ? "on" : ""));
+  el.append(head);
+  if (occ.extra) {
+    const rm = occ.own ? twoTap("Remove this session", "Tap again to remove", () => { DB.extra[occ.inst.key] = extrasOf(occ.inst).filter(e => e.own !== occ.own); delete DB.own[occ.own]; save(); render(); }, "btn ghost sm")
+      : h("button", { type: "button", class: "btn ghost sm", onclick: () => { DB.extra[occ.inst.key] = extrasOf(occ.inst).filter(e => !(e.at === occ.d && e.t === occ.t && e.sid === s.id)); save(); ui.flash = s.title + " is back on day " + (occ.from + 1) + "."; render(); } }, "Put it back on day " + (occ.from + 1));
+    el.append(h("div", { class: "row" }, h("span", { class: "small", text: occ.own ? "Your extra session." : "Second session, moved from day " + (occ.from + 1) + "." }), rm,
+      occ.own ? h("button", { type: "button", class: "btn ghost sm", onclick: () => { ui.b = { own: occ.own }; go("build"); } }, "Edit it") : null));
+  }
+  if (s.items.some(it => it.hold) && occ.inst && !occ.own) {
+    const held = heldBack(occ), asW = !!(log && log.asW);
+    if (held) el.append(h("div", { class: "banner" }, h("b", { text: "Held back. " }), "You haven't completed this session in an earlier cycle, so its hold items use the step after your last completed one. ",
+      h("button", { type: "button", class: "lnk", onclick: () => { setLog(occ, d => { d.asW = true; }); render(); } }, "Do it as written")));
+    else if (asW) el.append(h("div", { class: "banner" }, "Doing it as written. ", h("button", { type: "button", class: "lnk", onclick: () => { setLog(occ, d => { d.asW = false; }); render(); } }, "Back to the held step")));
+  }
+  if (s.notes) el.append(h("p", { class: "notes", text: s.notes }));
+  const subOn = !!((log && log.sub) || (awayOf(occ.date) && !(log && log.done)) || ui.sub === occ.key);
+  const items = h("div", { class: "stack" }, s.items.map(it => itemView(occ, it)));
+  if (subOn) el.append(subCard(occ), h("details", { class: "fold" }, h("summary", { text: "Planned session" }), items));
+  else el.append(items);
+  const done = isDone(occ);
+  const db = h("button", { type: "button", class: "done", "aria-pressed": String(done) }, done ? "✓ Done" : "Mark done");
+  db.addEventListener("click", () => { const on = !isDone(occ); setLog(occ, d => { d.done = on; }); if (on) afterDone(occ); render(); });
+  if (!subOn) el.append(h("div", { class: "quick" }, db, h("button", { type: "button", class: "btn ghost", onclick: () => { ui.sub = occ.key; render(); } }, "Did something else")));
+  const nt = area(log && log.notes, v => setLog(occ, d => { d.notes = v; }), "How it went, niggles, what to change", 2);
+  el.append(h("details", { class: "fold", open: !!(log && log.notes) }, h("summary", { text: "Notes" }), nt));
+  return el;
+}
+// marking done: lifts with ticked sets update the 1RM (raise only)
+function afterDone(occ) {
+  const log = DB.logs[occ.key]; if (!log) return;
+  Object.values(log.v || {}).forEach(val => { if (val && val.lift) { const b = bestSet(val); if (b) saveRM(val.name, b.e, b.kg, b.reps, occ.date); } });
+}
+function bestSet(val) {
+  let best = null;
+  (val.sets || []).forEach(st => { const kg = num(st.kg), r = num(st.reps); if (st.ok && kg > 0 && r > 0 && r <= 20) { const e = e1rm(kg, r); if (!best || e > best.e) best = { e, kg, reps: r }; } });
+  return best;
+}
+
+/* ---------------- items ---------------- */
+function itemView(occ, it) {
+  const log = DB.logs[occ.key], val = log && log.v ? log.v[it.id] : null, k = stepOf(occ, it), held = it.hold && occ.inst && k < occ.inst.k;
+  const box = h("div", { class: "item" });
+  const put = fn => setLog(occ, d => { d.v[it.id] = d.v[it.id] || {}; fn(d.v[it.id]); });
+  if (it.type === "note") { box.append(h("p", { class: "notes", text: it.text })); return box; }
+  if (it.type === "lift") return liftView(occ, it, val, box);
+  if (it.type === "cardio") {
+    const dist = cyc(it.dist, k), time = cyc(it.time, k), load = cyc(it.load, k), V = val || {};
+    const tgt = [dist ? dist + " " + DU() : "", time ? time : "", load ? load + " " + U() + " load" : ""].filter(Boolean).join(", ");
+    box.append(h("div", { class: "ih" }, h("b", { text: it.name || "Cardio" }), tgt ? h("span", { class: "rx", text: tgt + (held ? " (held step " + (k + 1) + ")" : "") }) : null));
+    if (it.desc) box.append(h("p", { class: "notes", text: it.desc }));
+    const pace = h("div", { class: "why" });
+    const paint = () => { const d = num((DB.logs[occ.key] && DB.logs[occ.key].v[it.id] || {}).dist), tm = parseTime((DB.logs[occ.key] && DB.logs[occ.key].v[it.id] || {}).time); pace.textContent = d && tm ? "Pace " + fmtMin(tm / d) + " per " + DU() : ""; };
+    const mk = (f, lab, ph, im) => field(lab, inp(V[f], x => { put(o => { o.cardio = true; o.name = it.name; o[f] = x; }); paint(); }, { ph, im }));
+    box.append(h("div", { class: "flds c3" }, mk("dist", "Distance (" + DU() + ")", dist || "", "decimal"), mk("time", "Time", time || "mm:ss", "text"), mk("load", "Load (" + U() + ")", load || "", "decimal")), pace);
+    paint(); return box;
+  }
+  if (it.type === "list") {
+    const rounds = parseInt(cyc(it.rounds, k), 10) || 0, V = val || {};
+    box.append(h("div", { class: "ih" }, h("b", { text: it.name || "Circuit" }), rounds ? h("span", { class: "rx", text: plural(rounds, "round") + (it.rest ? ", rest " + it.rest : "") }) : null));
+    if (it.rows.length) box.append(h("div", { class: "tw" }, h("table", { class: "rx" }, h("tr", null, h("th", { text: "Exercise" }), h("th", { text: "Reps / dist" }), h("th", { text: "Load" })),
+      it.rows.map(r => h("tr", null, h("td", { text: r.name }), h("td", { text: cyc(r.reps, k) }), h("td", { text: cyc(r.load, k) || "" }))))));
+    if (rounds) box.append(tickRow("Rounds", rounds, V.n || 0, n => { put(o => { o.list = true; o.name = it.name; o.n = n; }); }, String(it.rest || "").trim() ? restOf(it) : 0));
+    const loaded = it.rows.filter(r => LOADED.test(cyc(r.load, k) || ""));
+    loaded.forEach(r => {
+      const last = lastWeight(r.name, occ), cur = V.w && V.w[r.name];
+      const i = inp(cur != null ? cur : (last ? last.kg : ""), x => put(o => { o.list = true; o.name = it.name; o.w = o.w || {}; o.w[r.name] = x; }), { im: "decimal", label: r.name + " weight", ph: U(), cls: cur == null && last ? "pre" : "" });
+      box.append(h("div", { class: "flds" }, h("div", { class: "f" }, h("span", null, r.name), h("span", { class: "small", text: "Program: " + cyc(r.load, k) + (cur == null && last ? ". Last: " + last.kg + " on " + fmtShort(last.date) : "") })), i));
+    });
+    box.append(field("Time", inp(V.time, x => put(o => { o.list = true; o.name = it.name; o.time = x; }), { ph: "mm:ss" })));
+    return box;
+  }
+  if (it.type === "ticks") { const n = parseInt(cyc(it.n, k), 10) || 0, V = val || {}; box.append(tickRow(it.label || "Rounds", n, V.n || 0, x => put(o => { o.ticks = true; o.label = it.label; o.n = x; }), 0)); return box; }
+  if (it.type === "fields") {
+    const V = (val && val.f) || {};
+    box.append(h("div", { class: "flds" }, it.labels.filter(Boolean).map(l => field(l, inp(V[l], x => put(o => { o.fields = true; o.f = o.f || {}; o.f[l] = x; }), { im: /notes?|felt|where/i.test(l) ? "text" : "decimal" })))));
+    return box;
+  }
+  return box;
+}
+function tickRow(label, n, cur, onSet, restSec) {
+  const row = h("div", { class: "ticks", role: "group", "aria-label": label }, h("span", { class: "tl", text: label }));
+  for (let i = 1; i <= Math.min(n, 30); i++) {
+    const b = h("button", { type: "button", "aria-pressed": String(i <= cur), "aria-label": label + " " + i }, String(i));
+    b.addEventListener("click", () => { const now = (i <= cur && i === cur) ? i - 1 : i; cur = now; $$("button", row).forEach((x, j) => x.setAttribute("aria-pressed", String(j + 1 <= now))); onSet(now); if (now === i && restSec && i < n) startTimer(restSec, "Rest"); });
+    row.append(b);
+  }
+  return row;
+}
+function lastWeight(name, occ) {
+  const L = logsByDate().filter(x => x.key !== occ.key && (!occ.date || x.date < occ.date));
+  for (let i = L.length - 1; i >= 0; i--) for (const id in (L[i].v || {})) { const o = L[i].v[id]; if (o && o.w && num(o.w[name]) > 0) return { kg: o.w[name], date: L[i].date }; }
+  return null;
+}
+const restOf = it => { const r = String(it.rest || "").trim(); if (!r) return num(DB.set.rest) || 0; return r.indexOf(":") >= 0 ? (parseTime(r) || 0) * 60 : (num(r) || 0); };
+function liftView(occ, it, val, box) {
+  const plan = liftPlan(occ, it), V = val || { sets: [] }, rest = restOf(it), held = it.hold && occ.inst && plan.step < occ.inst.k;
+  const loadTxt = it.mode === "pct" ? (plan.pct ? plan.pct.join("-") + "%" : "% of 1RM") : it.mode === "kg" ? (cyc(it.load, plan.step) ? cyc(it.load, plan.step) + " " + U() : "") : "";
+  box.append(h("div", { class: "ih" }, h("b", { text: it.name || "Lift" }), h("span", { class: "rx", text: plan.sets + " x " + plan.reps + (loadTxt ? " @ " + loadTxt : "") + (rest ? ", rest " + fmtMin(rest / 60) : "") + (held ? " (held step " + (plan.step + 1) + ")" : "") })));
+  if (plan.why) box.append(h("div", { class: "why", text: plan.why }));
+  if (it.mode === "pct" && plan.pct && !num(DB.rm[liftKey(it.name)])) {
+    const rmIn = inp("", () => {}, { im: "decimal", ph: U(), label: (it.name || "Lift") + " 1RM" });
+    rmIn.addEventListener("change", () => { const y = num(rmIn.value); if (!y) return; const k = liftKey(it.name); DB.rm[k] = y; DB.rmsrc[k] = { date: todayISO() }; save(); render(); });
+    box.append(h("div", { class: "awrow" }, h("span", { class: "small", text: "Your 1RM for " + (it.name || "this lift") }), h("div", { style: "width:110px" }, rmIn)));
+  }
+  const sets = h("div", { class: "sets" }, h("div", { class: "sethead", "aria-hidden": "true" }, h("span", { text: "Set" }), h("span", { text: U() }), h("span", { text: "Reps" }), h("span", { text: "Done" })));
+  const n = Math.max(plan.sets, (V.sets || []).length), est = h("div", { class: "est", "aria-live": "polite" });
+  const put = fn => setLog(occ, d => { const o = d.v[it.id] = d.v[it.id] || { lift: true, sets: [] }; o.lift = true; o.name = it.name; o.pct = plan.pct; o.rr = plan.rr; o.n = plan.sets; if (plan.pct && o.rm0 == null) o.rm0 = num(DB.rm[liftKey(it.name)]) || 0; o.sets = o.sets || []; fn(o); });
+  const paintEst = () => {
+    est.innerHTML = ""; const cur = DB.logs[occ.key] && DB.logs[occ.key].v[it.id], b = cur ? bestSet(cur) : null; if (!b) return;
+    const k = liftKey(it.name), saved = num(DB.rm[k]), prevBest = bestE1rm(it.name, occ);
+    est.append(h("span", { text: "Est. 1RM " + fmtKg(b.e) + " " + U() + " from " + fmtKg(b.kg) + " x " + b.reps + "." }));
+    if (prevBest != null && b.e > prevBest) est.append(h("span", { class: "pr", text: "Personal best." }));
+    if (saved && b.e < saved) est.append(h("button", { type: "button", class: "mini-btn", onclick: () => { DB.rm[k] = b.e; DB.rmsrc[k] = { kg: b.kg, reps: b.reps, date: occ.date }; save(); toast("1RM for " + it.name + " set to " + fmtKg(b.e) + " " + U() + "."); paintEst(); } }, "Use as 1RM"));
+    else if (saved && b.e > saved * 1.3) est.append(h("button", { type: "button", class: "mini-btn", onclick: () => { DB.rm[k] = b.e; DB.rmsrc[k] = { kg: b.kg, reps: b.reps, date: occ.date }; save(); paintEst(); } }, "Well above your 1RM: use it"));
+  };
+  for (let i = 0; i < n; i++) {
+    const st = (V.sets || [])[i] || {}, logged = st.kg != null && st.kg !== "";
+    const kg = inp(logged ? st.kg : (plan.kg != null ? fmtKg(plan.kg) : ""), x => { put(o => { o.sets[i] = Object.assign(o.sets[i] || {}, { kg: x }); }); kg.classList.remove("pre"); }, { im: "decimal", label: "Set " + (i + 1) + " " + U(), cls: logged ? "" : "pre" });
+    const reps = inp(st.reps, x => put(o => { o.sets[i] = Object.assign(o.sets[i] || {}, { reps: x }); }), { im: "numeric", ph: plan.reps || "reps", label: "Set " + (i + 1) + " reps" });
+    const tk = h("button", { type: "button", class: "tick", "aria-pressed": String(!!st.ok), "aria-label": "Set " + (i + 1) + " done" }, "✓");
+    tk.addEventListener("click", () => {
+      const on = tk.getAttribute("aria-pressed") !== "true";
+      if (on && !num(kg.value) && it.mode !== "free") { kg.focus(); toast("Enter the weight first."); return; }
+      const r = reps.value || (plan.rr ? String(plan.rr[1] === plan.rr[0] ? plan.rr[0] : plan.rr[0]) : "");
+      if (on && !reps.value && r) reps.value = r;
+      put(o => { o.sets[i] = Object.assign(o.sets[i] || {}, { kg: kg.value, reps: reps.value, ok: on }); });
+      kg.classList.remove("pre"); tk.setAttribute("aria-pressed", String(on));
+      if (on) { if (rest) startTimer(rest, "Rest"); const b = bestSet(DB.logs[occ.key].v[it.id]); if (b) { const res = saveRM(it.name, b.e, b.kg, b.reps, occ.date); if (res === "saved") toast("1RM for " + it.name + ": " + fmtKg(b.e) + " " + U() + "."); } }
+      paintEst();
+    });
+    sets.append(h("div", { class: "setrow" }, h("span", { class: "n", text: String(i + 1) }), kg, reps, tk));
+  }
+  box.append(sets, est);
+  const pkg = plan.kg != null ? plan.kg : null;
+  box.append(h("div", { class: "row" }, h("button", { type: "button", class: "mini-btn", onclick: () => { put(o => { o.sets.length = Math.max(o.sets.length, n); o.sets.push({}); }); render(); } }, "+ Set"),
+    pkg ? h("details", { class: "small" }, h("summary", { text: "Plates for " + fmtKg(pkg) + " " + U() }), h("span", { text: platesText(pkg) })) : null));
+  paintEst();
+  return box;
+}
+function bestE1rm(name, occ) {
+  const k = liftKey(name); let best = null;
+  logsByDate().forEach(x => { if (x.key === occ.key || (occ.date && x.date > occ.date)) return; Object.values(x.v || {}).forEach(o => { if (o && o.lift && liftKey(o.name) === k) { const b = bestSet(o); if (b && (best == null || b.e > best)) best = b.e; } }); });
+  return best;
+}
+
+/* ---------------- did something else ---------------- */
+const SUB_TYPES = ["Run", "Walk / hike", "Ruck", "Swim", "Gym", "Bike", "Sport", "Other", "Rest / recovery"], SUB_REST = "Rest / recovery";
+function subCard(occ) {
+  const log = DB.logs[occ.key], cur = Object.assign({ what: "", type: "", mins: "", km: "", kg: "", notes: "" }, (log && log.sub) || {});
+  const saveS = () => setLog(occ, d => { d.sub = Object.assign({}, cur); });
+  const box = h("div", { class: "stack" }, h("h3", { text: "What you did instead" }));
+  const isRest = cur.type === SUB_REST;
+  const chips = h("div", { class: "seg", role: "group", "aria-label": "Type" }, SUB_TYPES.map(t => h("button", { type: "button", "aria-pressed": String(cur.type === t), onclick: () => {
+    const was = cur.type === SUB_REST; cur.type = cur.type === t ? "" : t;
+    if (cur.type === SUB_REST && isDone(occ)) setLog(occ, d => { d.done = false; });
+    saveS(); ui.sub = occ.key; render(); if (cur.type === SUB_REST && !was) setTimeout(() => { const n = $("#view textarea"); if (n) n.focus(); }, 30);
+  } }, t)));
+  const nt = area(cur.notes, x => { cur.notes = x; saveS(); }, isRest ? "Why: recalled to work, sick, sore, travel, and any recovery you did" : "Where, how it felt", isRest ? 4 : 2);
+  if (isRest) box.append(chips, field("Why you rested, and any recovery", nt), h("p", { class: "small", text: "A rest day never counts as the planned session." }));
+  else {
+    const f = (k, l, im, ph) => field(l, inp(cur[k], x => { cur[k] = x; saveS(); }, { im, ph }));
+    const done = isDone(occ);
+    const ct = h("button", { type: "button", class: "done", "aria-pressed": String(done) }, done ? "✓ Counts as the planned session" : "Count it as the planned session");
+    ct.addEventListener("click", () => { const on = !isDone(occ); setLog(occ, d => { d.done = on; d.sub = Object.assign({}, cur); }); render(); });
+    box.append(f("what", "What you did", "text", "e.g. 12 km coastal hike with a 15 kg pack"), chips,
+      h("div", { class: "flds c3" }, f("mins", "Minutes", "numeric"), f("km", "Distance (" + DU() + ")", "decimal"), f("kg", "Load (" + U() + ")", "decimal")),
+      field("Notes", nt), ct, h("p", { class: "small", text: "Counting it marks the planned session done, so held items step up next cycle." }));
+  }
+  if (log && log.sub) box.append(h("button", { type: "button", class: "btn ghost sm", onclick: () => { setLog(occ, d => { delete d.sub; }); ui.sub = null; render(); } }, "Remove this entry"));
+  else if (!awayOf(occ.date)) box.append(h("button", { type: "button", class: "btn ghost sm", onclick: () => { ui.sub = null; render(); } }, "Cancel"));
+  return box;
+}
+
+/* ---------------- change this day ---------------- */
+function changeCard(rd) {
+  const inst = rd.inst, d = rd.d, body = h("div", { class: "stack" });
+  const sw = h("select", { class: "in", "aria-label": "Swap this day with" }, h("option", { value: "" }, "Swap this day with…"));
+  for (let p = 0; p < inst.len; p++) { if (p === d) continue; const o = resolveDay(inst, p); sw.append(h("option", { value: String(p) }, "Day " + (p + 1) + ", " + fmt(o.date) + ": " + (o.all.length ? o.all.map(x => x.s.title).join(" + ") : "Rest"))); }
+  sw.addEventListener("change", () => { if (sw.value === "") return; const p = +sw.value; swapDays(inst, d, p); ui.flash = "Swapped with day " + (p + 1) + ". Logs stay with each session."; render(); window.scrollTo(0, 0); });
+  const add = h("select", { class: "in", "aria-label": "Add a second session" }, h("option", { value: "" }, "Add another session today…"));
+  for (let p = 0; p < inst.len; p++) { if (p === d) continue; const o = resolveDay(inst, p); o.occ.forEach(x => add.append(h("option", { value: p + "|" + x.s.id }, "From day " + (p + 1) + ": " + x.s.title))); }
+  add.append(h("option", { value: "own" }, "Write my own session"));
+  add.addEventListener("change", () => {
+    if (!add.value) return;
+    const list = extrasOf(inst).slice();
+    if (add.value === "own") { const id = uid(); DB.own[id] = newSession("Extra session", "other"); list.push({ at: d, own: id }); DB.extra[inst.key] = list; save(); ui.b = { own: id }; go("build"); return; }
+    const [p, sid] = add.value.split("|"), t = permOf(inst)[+p];
+    list.push({ at: d, t, sid }); DB.extra[inst.key] = list; save(); ui.flash = "Added as a second session. Day " + (+p + 1) + " loses that session."; render(); window.scrollTo(0, 0);
+  });
+  const changed = permOf(inst).some((v, i) => v !== i) || extrasOf(inst).length;
+  body.append(h("p", { class: "small", text: "Swap days within this cycle, do two sessions on one day, or change just this date. Logs stay with each session." }), sw, add,
+    h("button", { type: "button", class: "btn ghost", onclick: () => { if (!DB.dates[rd.date]) DB.dates[rd.date] = clone(rd.day); save(); ui.b = { date: rd.date }; go("build"); } }, rd.src === "date" ? "Edit this date" : "Change this date only"),
+    changed ? h("button", { type: "button", class: "btn ghost", onclick: () => { delete DB.moves[inst.key]; (extrasOf(inst)).forEach(e => { if (e.own) delete DB.own[e.own]; }); delete DB.extra[inst.key]; save(); ui.flash = "This cycle is back as planned."; render(); } }, "Put this cycle back as planned") : null);
+  return h("details", { class: "fold card", open: ui.card === "change" ? true : null }, h("summary", { text: changed ? "Change this day (cycle changed)" : "Change this day" }), body);
+}
+
+/* ---------------- plan ---------------- */
+function cycleStats(inst) {
+  let n = 0, done = 0;
+  for (let p = 0; p < inst.len; p++) { const rd = resolveDay(inst, p); rd.all.forEach(o => { n++; if (isDone(o)) done++; }); }
+  return { n, done };
+}
+function miniStrip(inst) {
+  const row = h("div", { class: "mini", "aria-hidden": "true" }), today = todayISO();
+  for (let p = 0; p < inst.len; p++) { const rd = resolveDay(inst, p), o = rd.all[0]; row.append(o ? mark(o.s.type, (rd.all.every(isDone) ? "on" : "") + (rd.date === today ? " now" : "")) : h("span", { class: "mk r" + (rd.date === today ? " now" : ""), text: "" })); }
+  return row;
+}
+function viewPlan(v) {
+  if (!DB.prog) return viewWelcome(v);
+  if (ui.pc) { const inst = instByKey(ui.pc); if (inst) return viewCycle(v, inst); ui.pc = null; }
+  const P = DB.prog, now = isISO(P.start) ? instAt(todayISO()) : null, nowKey = now && now.inst ? now.inst.key : "";
+  v.append(h("h1", { text: "Plan" }));
+  v.append(h("p", { class: "small", text: P.name + ": " + plural(P.phases.length, "phase") + ", " + plural(progLen(), "day") + (isISO(P.start) ? ", from " + fmt(P.start, { year: "numeric" }) + " to " + fmt(addDays(P.start, progLen() - 1), { year: "numeric" }) : "") + (P.loop ? ". Repeats from the top when it ends." : ".") }));
+  if (!isISO(P.start)) v.append(h("div", { class: "card stack" }, h("p", { text: "No start date yet, so the plan has no dates." }), startInput()));
+  const lap = now && now.inst ? now.inst.lap : 0;
+  P.phases.forEach((ph, pi) => {
+    const g = h("section", { class: "stack" }, h("h2", { text: ph.name }), h("p", { class: "small", text: plural(ph.reps, "cycle") + " of " + plural(ph.len, "day") }));
+    allInsts(lap).filter(x => x.pi === pi).forEach(inst => {
+      const st = cycleStats(inst);
+      g.append(h("button", { type: "button", class: "cy" + (inst.key === nowKey ? " now" : ""), onclick: () => { ui.pc = inst.key; render(); window.scrollTo(0, 0); } },
+        h("span", { class: "id", text: String(inst.k + 1) }),
+        h("div", null, h("div", { class: "t", text: "Cycle " + (inst.k + 1) + (inst.key === nowKey ? ", now" : "") }), h("div", { class: "d", text: inst.start ? fmtShort(inst.start) + " to " + fmtShort(addDays(inst.start, inst.len - 1)) : "Undated" })),
+        h("span", { class: "cnt", text: st.done + "/" + st.n }), miniStrip(inst)));
+    });
+    v.append(g);
+  });
+}
+function viewCycle(v, inst) {
+  v.append(h("button", { type: "button", class: "btn ghost sm", onclick: () => { ui.pc = null; render(); } }, "‹ All cycles"));
+  v.append(h("div", null, h("h1", { text: inst.ph.name + ", cycle " + (inst.k + 1) }), h("p", { class: "small", text: inst.start ? fmt(inst.start) + " to " + fmt(addDays(inst.start, inst.len - 1)) : "" })));
+  const list = h("div", { class: "card" });
+  for (let p = 0; p < inst.len; p++) {
+    const rd = resolveDay(inst, p), aw = awayOf(rd.date);
+    const notes = [aw ? "Away" + (aw.label ? " (" + aw.label + ")" : "") : "", rd.src === "date" ? "Changed for this date" : "", rd.moved ? "Moved from day " + (rd.t + 1) : "", rd.extra.length ? plural(rd.extra.length, "extra session") : ""].filter(Boolean);
+    rd.all.forEach(o => { const l = DB.logs[o.key]; if (l && l.sub) notes.push(l.sub.type === SUB_REST ? "Rested" : "Did instead: " + (l.sub.what || l.sub.type || "other")); if (heldBack(o)) notes.push("Held back"); });
+    const done = rd.all.length && rd.all.every(isDone);
+    list.append(h("button", { type: "button", class: "drow", onclick: () => { ui.sel = rd.date; ui.tab = "today"; ui.pc = null; render(); window.scrollTo(0, 0); } },
+      h("span", { class: "dn" }, h("b", { text: "Day " + (p + 1) }), rd.date ? fmtShort(rd.date) : ""),
+      h("div", null, h("div", { class: "tt", text: rd.all.length ? rd.all.map(o => o.s.title).join(" + ") : "Rest" }), notes.length ? h("div", { class: "pl", text: notes.join(". ") + "." }) : (rd.day.label ? h("div", { class: "pl", text: rd.day.label }) : null)),
+      rd.all.length ? h("span", { class: "ck" + (done ? " on" : ""), "aria-label": done ? "Done" : "Not done" }) : h("span")));
+  }
+  v.append(list);
+  if (permOf(inst).some((x, i) => x !== i) || extrasOf(inst).length) v.append(h("button", { type: "button", class: "btn ghost", onclick: () => { delete DB.moves[inst.key]; extrasOf(inst).forEach(e => { if (e.own) delete DB.own[e.own]; }); delete DB.extra[inst.key]; save(); render(); } }, "Put this cycle back as planned"));
+  v.append(h("button", { type: "button", class: "btn ghost", onclick: () => { ui.b = { phase: inst.ph.id, cyc: inst.k }; go("build"); } }, "Change this cycle's plan"));
+}
+
+/* ---------------- welcome ---------------- */
+function viewWelcome(v) {
+  v.append(h("div", { class: "hero" },
+    h("span", { class: "phiw", "aria-hidden": "true", html: '<svg class="phi" viewBox="0 0 24 24"><ellipse cx="12" cy="12" rx="6" ry="5"/><path d="M12 3.5v17M9.8 3.5h4.4M9.8 20.5h4.4"/></svg>' }),
+    h("h1", { text: "Askesis" }),
+    h("p", { text: "Greek for training. The Stoic Musonius Rufus taught that we are body and soul, so we train both. Build your program here, then log every session on your phone." }),
+    DB.prog ? null : h("p", { class: "small", text: "Everything stays in this browser on this device. Back it up from Setup." })));
+  if (ui.incoming) return viewIncoming(v);
+  v.append(h("div", { class: "stack" }, h("h2", { text: "Start from a template" }), h("div", { class: "tpl" }, TEMPLATES.map(t => h("button", { type: "button", onclick: () => adoptProgram(t.make(), true) }, h("b", { text: t.name }), h("span", { class: "small", text: t.blurb }))))));
+  const file = h("input", { type: "file", accept: "application/json,.json", class: "hidden" });
+  file.addEventListener("change", () => readFile(file, x => { if (x && x.prog) adoptProgram(x.prog, true); else if (x && x.db) restoreBackup(x); else toast("That file isn't an Askesis program or backup."); }));
+  v.append(h("div", { class: "card stack" }, h("h2", { text: "Got a link or file?" }), h("p", { class: "small", text: "Open a shared program link in this browser and it loads here. A program file or a backup loads from the button below." }),
+    h("button", { type: "button", class: "btn ghost", onclick: () => file.click() }, "Load a file"), file));
+}
+function viewIncoming(v) {
+  const p = ui.incoming;
+  v.append(h("div", { class: "card stack" }, h("h2", { text: "Load " + p.name + "?" }),
+    h("p", { text: plural(p.phases.length, "phase") + ", " + plural(p.phases.reduce((a, ph) => a + ph.len * ph.reps, 0), "day") + ". " + p.phases.map(ph => ph.name + ": " + plural(ph.reps, "cycle") + " of " + plural(ph.len, "day")).join("; ") + "." }),
+    p.note ? h("p", { class: "small", text: p.note }) : null,
+    DB.prog ? h("p", { class: "small", text: "This replaces " + DB.prog.name + ". Your logs, 1RMs and measurements stay." } ) : null,
+    h("button", { type: "button", class: "btn", onclick: () => { const x = ui.incoming; ui.incoming = null; adoptProgram(x, true); } }, "Use this program"),
+    h("button", { type: "button", class: "btn ghost", onclick: () => { ui.incoming = null; render(); } }, "Not now")));
+}
+function adoptProgram(p, askStart) {
+  const keepStart = DB.prog && DB.prog.start;
+  DB.prog = normProg(clone(p)); DB.prog.id = uid();
+  if (!isISO(DB.prog.start)) DB.prog.start = keepStart || todayISO();
+  save(); ui.b = null; ui.sel = null;
+  ui.flash = DB.prog.name + " is set up, starting " + fmt(DB.prog.start, { year: "numeric" }) + ". Change the start date or anything else in Program.";
+  go(askStart ? "build" : "today");
+}
+
+/* ---------------- program builder ---------------- */
+const phaseById = id => DB.prog && DB.prog.phases.find(p => p.id === id);
+function crumbs(parts) {
+  return h("nav", { class: "crumbs", "aria-label": "Where you are" }, parts.map((p, i) => i < parts.length - 1 ? [h("button", { type: "button", onclick: () => { ui.b = p[1]; render(); window.scrollTo(0, 0); } }, p[0]), h("span", { text: "›" })] : h("span", { text: p[0] })));
+}
+function viewBuild(v) {
+  if (!DB.prog) return viewWelcome(v);
+  if (ui.flash) { v.append(h("div", { class: "banner good", role: "status", text: ui.flash })); ui.flash = ""; }
+  const b = ui.b || {};
+  if (b.own) return buildOwn(v, b);
+  if (b.date) return b.sess ? buildSession(v, b) : buildDay(v, b);
+  if (b.phase && phaseById(b.phase)) { if (b.sess) return buildSession(v, b); if (b.day != null) return buildDay(v, b); return buildPhase(v, b); }
+  ui.b = null; buildProgram(v);
+}
+function buildProgram(v) {
+  const P = DB.prog;
+  v.append(h("h1", { text: "Program" }));
+  const nm = inp(P.name, x => { P.name = x || "My program"; save(); $("#pname").textContent = P.name; }, { label: "Program name" });
+  const st = h("input", { class: "in", type: "date", value: P.start || "" }); st.addEventListener("change", () => { if (isISO(st.value)) { P.start = st.value; save(); render(); } });
+  v.append(h("div", { class: "card stack" }, field("Name", nm), field("Day 1 is on", st), field("About this program", area(P.note, x => { P.note = x; save(); }, "Goal, source, anything someone you share it with should know", 2)),
+    h("div", { class: "row" }, h("span", { text: "When it ends" }), seg([["stop", "Stop"], ["loop", "Repeat from the top"]], P.loop ? "loop" : "stop", k => { P.loop = k === "loop"; save(); render(); }))));
+  const list = h("div", { class: "bl" });
+  P.phases.forEach((ph, i) => {
+    const sessions = ph.days.reduce((a, d) => a + d.sessions.length, 0);
+    list.append(h("div", { class: "row", style: "flex-wrap:nowrap" },
+      h("button", { type: "button", class: "bitem", onclick: () => { ui.b = { phase: ph.id }; render(); window.scrollTo(0, 0); } },
+        h("div", null, h("div", { class: "t", text: ph.name }), h("div", { class: "d", text: plural(ph.reps, "cycle") + " of " + plural(ph.len, "day") + ", " + plural(sessions, "session") + " a cycle" })), h("span", { text: "›" })),
+      h("div", { class: "ctl" }, h("button", { type: "button", class: "mini-btn", "aria-label": "Move " + ph.name + " up", disabled: i === 0 ? true : null, onclick: () => { P.phases.splice(i - 1, 0, P.phases.splice(i, 1)[0]); save(); render(); } }, "↑"))));
+  });
+  v.append(h("section", { class: "stack" }, h("h2", { text: "Phases" }), h("p", { class: "small", text: "A phase is a cycle of days that repeats. Use 7 days for a week, 8 or 10 for shift rosters. Each phase can run for any number of cycles." }), list,
+    h("button", { type: "button", class: "btn ghost", onclick: () => { const ph = { id: uid(), name: "Phase " + (P.phases.length + 1), len: P.phases.length ? P.phases[P.phases.length - 1].len : 7, reps: 4, days: [], over: {} }; for (let i = 0; i < ph.len; i++) ph.days.push(restDay()); P.phases.push(ph); save(); ui.b = { phase: ph.id }; render(); } }, "+ Add a phase")));
+  v.append(shareCard());
+}
+function shareCard() {
+  const P = DB.prog, out = h("div", { class: "stack" });
+  const file = h("input", { type: "file", accept: "application/json,.json", class: "hidden" });
+  file.addEventListener("change", () => readFile(file, x => { if (x && x.prog) { ui.incoming = normProg(x.prog); go("today"); } else toast("That file has no program in it."); }));
+  return h("div", { class: "card stack" }, h("h2", { text: "Share or swap programs" }),
+    h("p", { class: "small", text: "Send this program to someone: they open the link, Askesis loads the program into their browser, and their logs stay theirs. Your logs never go with it." }),
+    h("button", { type: "button", class: "btn", onclick: () => shareProgram() }, "Share this program"),
+    h("button", { type: "button", class: "btn ghost", onclick: () => downloadJSON({ app: "askesis", kind: "program", v: 1, prog: P }, slug(P.name) + ".askesis.json") }, "Save it as a file"),
+    h("button", { type: "button", class: "btn ghost", onclick: () => file.click() }, "Load a program file"), file,
+    h("details", { class: "fold" }, h("summary", { text: "Start a new program" }), h("div", { class: "tpl" }, h("p", { class: "small", text: "Replaces " + P.name + ". Logs, 1RMs and measurements stay." }),
+      TEMPLATES.map(t => h("button", { type: "button", onclick: () => { ui.incoming = t.make(); go("today"); } }, h("b", { text: t.name }), h("span", { class: "small", text: t.blurb }))))), out);
+}
+function buildPhase(v, b) {
+  const P = DB.prog, ph = phaseById(b.phase), pi = P.phases.indexOf(ph), k = b.cyc;
+  v.append(crumbs([["Program", null], [ph.name, b]]));
+  v.append(h("h1", { text: ph.name }));
+  const len = inp(ph.len, x => { const n = clamp(parseInt(x, 10) || ph.len, 1, 42); if (n === ph.len) return; lenTo = n; }, { im: "numeric", label: "Days per cycle" }); let lenTo = null;
+  len.addEventListener("change", () => { if (lenTo == null) return; const n = lenTo; lenTo = null;
+    if (n < ph.len && ph.days.slice(n).some(d => d.sessions.length)) { toast("Days " + (n + 1) + " to " + ph.len + " have sessions. Clear them first."); len.value = ph.len; return; }
+    while (ph.days.length < n) ph.days.push(restDay()); ph.days.length = n; ph.len = n; Object.keys(ph.over).forEach(c => Object.keys(ph.over[c]).forEach(t => { if (+t >= n) delete ph.over[c][t]; })); save(); render(); });
+  const reps = inp(ph.reps, x => { const n = clamp(parseInt(x, 10) || ph.reps, 1, 104); ph.reps = n; save(); }, { im: "numeric", label: "Cycles" });
+  reps.addEventListener("change", () => render());
+  v.append(h("div", { class: "card stack" }, field("Name", inp(ph.name, x => { ph.name = x || "Phase"; save(); })), h("div", { class: "flds" }, field("Days per cycle", len), field("Cycles", reps)),
+    h("p", { class: "small", text: plural(ph.reps * ph.len, "day") + " in all." })));
+  // which cycle you're editing
+  const cycOpts = [["all", "Every cycle"]].concat(Array.from({ length: Math.min(ph.reps, 52) }, (_, i) => ["c" + i, "Cycle " + (i + 1) + (ph.over[i] && Object.keys(ph.over[i]).length ? " *" : "")]));
+  const csel = h("select", { class: "in", "aria-label": "Which cycle to edit" }, cycOpts.map(([v2, l]) => h("option", { value: v2 }, l))); csel.value = k == null ? "all" : "c" + k;
+  csel.addEventListener("change", () => { ui.b = { phase: ph.id, cyc: csel.value === "all" ? null : +csel.value.slice(1) }; render(); });
+  v.append(h("section", { class: "stack" }, h("h2", { text: "Days" }), field("Editing", csel, k == null ? "Changes apply to every cycle unless a cycle has its own version of that day (marked *)." : "Changes apply to cycle " + (k + 1) + " only."), dayList(ph, k)));
+  v.append(h("div", { class: "row" },
+    h("button", { type: "button", class: "btn ghost", onclick: () => { const c = clone(ph); c.id = uid(); c.name = ph.name + " (copy)"; P.phases.splice(pi + 1, 0, c); save(); ui.b = { phase: c.id }; render(); } }, "Duplicate phase"),
+    P.phases.length > 1 ? twoTap("Delete phase", "Tap again to delete " + ph.name, () => { P.phases.splice(pi, 1); save(); ui.b = null; render(); }) : null));
+}
+function dayList(ph, k) {
+  const list = h("div", { class: "bl" });
+  ph.days.forEach((d0, t) => {
+    const own = k != null && ph.over[k] && ph.over[k][t], d = own || d0;
+    list.append(h("button", { type: "button", class: "bitem" + (d.sessions.length ? "" : " restd"), onclick: () => { ui.b = { phase: ph.id, day: t, cyc: k }; render(); window.scrollTo(0, 0); } },
+      h("div", null, h("div", { class: "t", text: "Day " + (t + 1) + (d.label ? ": " + d.label : "") + (own ? " (cycle " + (k + 1) + " version)" : "") }), h("div", { class: "d", text: d.sessions.length ? d.sessions.map(s => s.title).join(" + ") : "Rest" })), h("span", { text: "›" })));
+  });
+  return list;
+}
+// the day being edited: a date-only day, a cycle's own day, or the phase day
+function editDayRef(b) {
+  if (b.date) return { day: DB.dates[b.date] || (DB.dates[b.date] = restDay()), kind: "date" };
+  const ph = phaseById(b.phase);
+  if (b.cyc != null) { const o = ph.over[b.cyc] && ph.over[b.cyc][b.day]; return o ? { day: o, kind: "cycle", ph } : { day: ph.days[b.day], kind: "phase-view", ph }; }
+  return { day: ph.days[b.day], kind: "phase", ph };
+}
+function buildDay(v, b) {
+  const ref = editDayRef(b), d = ref.day;
+  if (b.date) v.append(crumbs([["Day", null], [fmt(b.date), b]]));
+  else { const ph = ref.ph; v.append(crumbs([["Program", null], [ph.name, { phase: ph.id, cyc: b.cyc }], ["Day " + (b.day + 1), b]])); }
+  v.append(h("h1", { text: b.date ? fmtLong(b.date) : "Day " + (b.day + 1) + (b.cyc != null ? ", cycle " + (b.cyc + 1) : "") }));
+  if (ref.kind === "date") v.append(h("div", { class: "banner" }, "Changes here apply to " + fmt(b.date) + " only. ", h("button", { type: "button", class: "lnk", onclick: () => { delete DB.dates[b.date]; save(); ui.sel = b.date; ui.flash = "This date is back to the program."; go("today"); } }, "Put it back to the program")));
+  if (ref.kind === "phase-view") {
+    v.append(h("div", { class: "banner" }, "Cycle " + (b.cyc + 1) + " uses the phase plan for this day. ", h("button", { type: "button", class: "lnk", onclick: () => { const ph = ref.ph; ph.over[b.cyc] = ph.over[b.cyc] || {}; ph.over[b.cyc][b.day] = cloneDay(ph.days[b.day], true); save(); render(); } }, "Make a cycle " + (b.cyc + 1) + " version")));
+    v.append(sessList(d, b, true)); return;
+  }
+  if (ref.kind === "cycle") v.append(h("div", { class: "banner" }, "Cycle " + (b.cyc + 1) + " has its own version of this day. ", h("button", { type: "button", class: "lnk", onclick: () => { delete ref.ph.over[b.cyc][b.day]; save(); render(); } }, "Go back to the phase plan")));
+  v.append(h("div", { class: "card stack" }, field("Label (optional)", inp(d.label, x => { d.label = x; save(); }, { ph: "e.g. Day shift, Monday, Long day" }))));
+  v.append(sessList(d, b, false));
+  const copy = h("select", { class: "in", "aria-label": "Copy sessions from another day" }, h("option", { value: "" }, "Copy sessions from…"));
+  const src = b.date ? (instAt(b.date) && instAt(b.date).inst ? instAt(b.date).inst.ph : DB.prog.phases[0]) : ref.ph;
+  DB.prog.phases.forEach(ph => ph.days.forEach((x, t) => { if (x.sessions.length && !(ph === src && t === b.day && !b.date)) copy.append(h("option", { value: ph.id + "|" + t }, ph.name + ", day " + (t + 1) + ": " + x.sessions.map(s => s.title).join(" + "))); }));
+  copy.addEventListener("change", () => { if (!copy.value) return; const [pid, t] = copy.value.split("|"), from = phaseById(pid).days[+t]; cloneDay(from, false).sessions.forEach(s => d.sessions.push(s)); d.rest = false; save(); render(); });
+  if (copy.options.length > 1) v.append(copy);
+}
+// copy a day; keepIds keeps session and item ids so a cycle's version still counts as the same session for hold steps
+function cloneDay(d, keepIds) { const c = clone(d); if (!keepIds) c.sessions.forEach(s => { s.id = uid(); s.items.forEach(it => { it.id = uid(); }); }); return c; }
+function sessList(d, b, ro) {
+  const list = h("div", { class: "bl" });
+  d.sessions.forEach((s, i) => list.append(h("div", { class: "row", style: "flex-wrap:nowrap" },
+    h("button", { type: "button", class: "bitem", disabled: ro ? true : null, onclick: () => { ui.b = Object.assign({}, b, { sess: s.id }); render(); window.scrollTo(0, 0); } },
+      h("div", null, h("div", { class: "t" }, mark(s.type), " ", s.title), h("div", { class: "d", text: s.items.length ? s.items.map(itemSummary).join("; ") : "No items yet" })), h("span", { text: "›" })),
+    ro ? null : h("div", { class: "ctl" }, h("button", { type: "button", class: "mini-btn", "aria-label": "Move up", disabled: i === 0 ? true : null, onclick: () => { d.sessions.splice(i - 1, 0, d.sessions.splice(i, 1)[0]); save(); render(); } }, "↑")))));
+  if (!d.sessions.length) list.append(h("div", { class: "empty", text: "Rest day. Add a session to train on this day." }));
+  return h("section", { class: "stack" }, h("h2", { text: "Sessions" }), list,
+    ro ? null : h("button", { type: "button", class: "btn ghost", onclick: () => { const s = newSession("Session " + (d.sessions.length + 1), "strength"); d.sessions.push(s); d.rest = false; save(); ui.b = Object.assign({}, b, { sess: s.id }); render(); window.scrollTo(0, 0); } }, "+ Add a session"));
+}
+function itemSummary(it) {
+  switch (it.type) {
+    case "lift": return (it.name || "Lift") + " " + it.sets + " x " + it.reps;
+    case "cardio": return (it.name || "Cardio") + (it.dist ? " " + it.dist + " " + DU() : "");
+    case "list": return (it.name || "Circuit") + (it.rounds ? ", " + it.rounds + " rounds" : "");
+    case "fields": return "Log: " + it.labels.filter(Boolean).join(", ");
+    case "ticks": return (it.label || "Ticks") + " x " + it.n;
+    default: return "Note";
+  }
+}
+function buildOwn(v, b) {
+  const s = DB.own[b.own]; if (!s) { ui.b = null; return buildProgram(v); }
+  v.append(crumbs([["Day", null], ["Your extra session", b]]));
+  sessionEditor(v, s, () => { ui.b = null; go("today"); }, "Back to the day");
+}
+function buildSession(v, b) {
+  const ref = editDayRef(b), s = ref.day.sessions.find(x => x.id === b.sess);
+  if (!s) { ui.b = Object.assign({}, b, { sess: null }); return render(); }
+  const back = Object.assign({}, b, { sess: null });
+  if (b.date) v.append(crumbs([["Day", null], [fmt(b.date), back], [s.title, b]]));
+  else v.append(crumbs([["Program", null], [ref.ph.name, { phase: ref.ph.id, cyc: b.cyc }], ["Day " + (b.day + 1), back], [s.title, b]]));
+  sessionEditor(v, s, () => { ui.b = back; render(); window.scrollTo(0, 0); }, "Done", () => { ref.day.sessions.splice(ref.day.sessions.indexOf(s), 1); save(); ui.b = back; render(); });
+}
+const LIFT_NAMES = () => { const out = new Set(); (DB.prog ? DB.prog.phases : []).forEach(ph => ph.days.forEach(d => d.sessions.forEach(s => s.items.forEach(it => { if (it.type === "lift" && it.name) out.add(it.name); })))); return Array.from(out).sort(); };
+function sessionEditor(v, s, done, doneLabel, del) {
+  v.append(h("h1", { text: s.title }));
+  v.append(h("div", { class: "card stack" }, field("Title", inp(s.title, x => { s.title = x || "Session"; save(); })),
+    h("div", { class: "f" }, h("span", { class: "fl", text: "Type" }), seg(TYPES.map(t => [t[0], t[2]]), s.type, k => { s.type = k; save(); render(); }, "Session type")),
+    field("Instructions", area(s.notes, x => { s.notes = x; save(); }, "Warm-up, how hard, anything to remember", 3))));
+  const dl = h("datalist", { id: "liftnames" }, LIFT_NAMES().map(n => h("option", { value: n })));
+  v.append(dl, h("section", { class: "stack" }, h("h2", { text: "What's in it" }), h("p", { class: "small", text: "Fields marked 'by cycle' take a list: 8, 9, 10 means 8 in cycle 1, 9 in cycle 2, 10 from cycle 3 on." }),
+    s.items.map((it, i) => itemEditor(s, it, i)),
+    h("div", { class: "row" }, ITEM_TYPES.map(([k, l]) => h("button", { type: "button", class: "btn ghost sm", onclick: () => { s.items.push(newItem(k)); save(); render(); } }, "+ " + l)))));
+  v.append(h("div", { class: "row" }, h("button", { type: "button", class: "btn", onclick: done }, doneLabel), del ? twoTap("Delete session", "Tap again to delete it", del) : null));
+}
+function itemEditor(s, it, i) {
+  const box = h("div", { class: "ied" }), lab = (ITEM_TYPES.find(t => t[0] === it.type) || ["", "Item"])[1];
+  const mv = dl => { const j = i + dl; if (j < 0 || j >= s.items.length) return; s.items.splice(j, 0, s.items.splice(i, 1)[0]); save(); render(); };
+  box.append(h("div", { class: "ih" }, h("b", { text: lab }), h("div", { class: "ctl" }, h("button", { type: "button", class: "mini-btn", "aria-label": "Move up", onclick: () => mv(-1) }, "↑"), h("button", { type: "button", class: "mini-btn", "aria-label": "Move down", onclick: () => mv(1) }, "↓"),
+    h("button", { type: "button", class: "mini-btn del", onclick: () => { s.items.splice(i, 1); save(); render(); } }, "Remove"))));
+  const f = (key, l, o) => field(l, inp(it[key], x => { it[key] = x; save(); }, o || {}), o && o.hint);
+  const hold = () => h("label", { class: "chk small" }, (() => { const c = h("input", { type: "checkbox" }); c.checked = !!it.hold; c.addEventListener("change", () => { it.hold = c.checked; save(); }); return c; })(), "Hold on a miss: step up only after you complete it (by-cycle values only)");
+  if (it.type === "lift") {
+    const name = inp(it.name, x => { it.name = x; save(); }, { ph: "e.g. Back squat", label: "Lift name" }); name.setAttribute("list", "liftnames");
+    box.append(field("Lift", name), h("div", { class: "flds" }, f("sets", "Sets (by cycle)", { im: "text", ph: "3" }), f("reps", "Reps (by cycle)", { ph: "8 or 8-12" })),
+      h("div", { class: "f" }, h("span", { class: "fl", text: "Load" }), seg([["kg", "Weight"], ["pct", "% of 1RM"], ["free", "Free"]], it.mode, k => { it.mode = k; save(); render(); }, "Load type")));
+    if (it.mode === "kg") box.append(f("load", "Weight in " + U() + " (by cycle, optional)", { im: "text", ph: "blank = you choose on the day" }));
+    if (it.mode === "pct") box.append(f("load", "% of 1RM (by cycle)", { ph: "70-75 or 65-75, 70-80, 75-85" }), h("p", { class: "small", text: "The weight comes from your 1RM, or scales from what you lifted last time when the % changes." }));
+    if (it.mode !== "pct") box.append(h("div", { class: "f" }, h("span", { class: "fl", text: "Progression" }), seg([["none", "As written"], ["linear", "Add weight when every rep is made"], ["double", "Double progression"]], it.rule, k => { it.rule = k; save(); render(); }, "Progression")),
+      it.rule === "double" ? h("p", { class: "small", text: "Use a rep range like 8-12. Same weight until every set reaches the top, then add weight." }) : null,
+      it.rule !== "none" ? f("inc", "Add each time (" + U() + ")", { im: "decimal", ph: String(stepKg()) }) : null);
+    box.append(h("div", { class: "flds" }, f("rest", "Rest between sets", { ph: fmtMin((num(DB.set.rest) || 0) / 60) + " (default)" })), hold());
+  } else if (it.type === "cardio") {
+    const name = inp(it.name, x => { it.name = x; save(); }, { ph: "Run, Ruck, Swim, Bike, Row", label: "Activity" }); name.setAttribute("list", "cardionames");
+    box.append(h("datalist", { id: "cardionames" }, ["Run", "Ruck", "Walk", "Swim", "Bike", "Row", "Ski erg", "Intervals"].map(n => h("option", { value: n }))),
+      field("Activity", name), f("desc", "How to do it", { ph: "e.g. 4 x 1600 m, 2 min rest, hard" }),
+      h("div", { class: "flds c3" }, f("dist", "Distance " + DU() + " (by cycle)", { im: "text" }), f("time", "Time (by cycle)", { ph: "40:00" }), f("load", "Load " + U() + " (by cycle)", { im: "text" })), hold());
+  } else if (it.type === "list") {
+    box.append(h("div", { class: "flds c3" }, f("name", "Name", { ph: "Circuit" }), f("rounds", "Rounds (by cycle)", { im: "text" }), f("rest", "Rest", { ph: "1:00" })));
+    it.rows.forEach((r, j) => box.append(h("div", { class: "lrow" },
+      inp(r.name, x => { r.name = x; save(); }, { ph: "Exercise", label: "Exercise " + (j + 1) }), inp(r.reps, x => { r.reps = x; save(); }, { ph: "Reps / dist", label: "Reps " + (j + 1) }), inp(r.load, x => { r.load = x; save(); }, { ph: "Load", label: "Load " + (j + 1) }),
+      h("button", { type: "button", class: "mini-btn del", "aria-label": "Remove exercise " + (j + 1), onclick: () => { it.rows.splice(j, 1); save(); render(); } }, "×"))));
+    box.append(h("button", { type: "button", class: "btn ghost sm", onclick: () => { it.rows.push({ name: "", reps: "", load: "" }); save(); render(); } }, "+ Exercise"), h("p", { class: "small", text: "A load with a weight (24kg, DB, vest, pack) gets a weight box on the day that remembers what you used." }), hold());
+  } else if (it.type === "fields") {
+    it.labels.forEach((l, j) => box.append(h("div", { class: "row", style: "flex-wrap:nowrap" }, inp(l, x => { it.labels[j] = x; save(); }, { ph: "e.g. Sleep hours, Split, Felt" }), h("button", { type: "button", class: "mini-btn del", "aria-label": "Remove field", onclick: () => { it.labels.splice(j, 1); save(); render(); } }, "×"))));
+    box.append(h("button", { type: "button", class: "btn ghost sm", onclick: () => { it.labels.push(""); save(); render(); } }, "+ Field"), h("p", { class: "small", text: "Number fields chart in Progress." }));
+  } else if (it.type === "ticks") {
+    box.append(h("div", { class: "flds" }, f("label", "Label", { ph: "Rounds" }), f("n", "Boxes (by cycle)", { im: "text" })), hold());
+  } else box.append(field("Text", area(it.text, x => { it.text = x; save(); }, "Anything worth reading on the day", 2)));
+  return box;
+}
+
+/* ---------------- sharing and files ---------------- */
+const slug = s => String(s || "program").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "program";
+const b64u = bytes => { let s = ""; for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]); return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); };
+const unb64u = s => { const b = atob(s.replace(/-/g, "+").replace(/_/g, "/")); const out = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) out[i] = b.charCodeAt(i); return out; };
+async function packProg(p) {
+  const json = JSON.stringify(p);
+  if (window.CompressionStream) { const st = new Blob([json]).stream().pipeThrough(new CompressionStream("deflate-raw")); return "z" + b64u(new Uint8Array(await new Response(st).arrayBuffer())); }
+  return "j" + b64u(new TextEncoder().encode(json));
+}
+async function unpackProg(s) {
+  const kind = s.charAt(0), bytes = unb64u(s.slice(1));
+  if (kind === "z") { const st = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate-raw")); return JSON.parse(await new Response(st).text()); }
+  return JSON.parse(new TextDecoder().decode(bytes));
+}
+async function shareProgram() {
+  const P = clone(DB.prog); delete P.start;
+  const url = location.origin + location.pathname + "#p=" + await packProg(P);
+  if (url.length > 60000) toast("This program is long for a link. Save it as a file and send that instead.");
+  const text = P.name + ": open this link to load the program into Askesis.";
+  if (navigator.share) { try { await navigator.share({ title: P.name, text, url }); return; } catch (e) { if (e && e.name === "AbortError") return; } }
+  try { await navigator.clipboard.writeText(url); toast("Link copied. Paste it to whoever you're sending it to."); } catch (e) { prompt("Copy this link:", url); }
+}
+function downloadJSON(obj, name) {
+  const blob = new Blob([JSON.stringify(obj, null, 1)], { type: "application/json" });
+  const f = new File([blob], name, { type: "application/json" });
+  if (navigator.canShare && navigator.canShare({ files: [f] }) && /iPhone|iPad|Android/i.test(navigator.userAgent)) { navigator.share({ files: [f], title: name }).catch(() => {}); return; }
+  const a = h("a", { href: URL.createObjectURL(blob), download: name }); document.body.append(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
+function readFile(input, cb) {
+  const f = input.files && input.files[0]; if (!f) return;
+  const r = new FileReader(); r.onload = () => { let x = null; try { x = JSON.parse(r.result); } catch (e) { toast("That file isn't valid JSON."); input.value = ""; return; } input.value = ""; cb(x); }; r.readAsText(f);
+}
+async function checkHash() {
+  const m = /[#&]p=([A-Za-z0-9_-]+)/.exec(location.hash || ""); if (!m) return;
+  try { ui.incoming = normProg(await unpackProg(m[1])); ui.tab = "today"; } catch (e) { toast("That program link is broken or cut off. Ask for the file instead."); }
+  history.replaceState(null, "", location.pathname + location.search);
+  render();
+}
+
+/* ---------------- progress ---------------- */
+function allVals(pred) { const out = []; logsByDate().forEach(x => Object.values(x.v || {}).forEach(o => { if (o && pred(o)) out.push({ log: x, o }); })); return out; }
+function liftNames() { const s = new Map(); allVals(o => o.lift).forEach(({ o }) => { if (o.name && bestSetAny(o)) s.set(liftKey(o.name), o.name); }); return Array.from(s.values()); }
+function bestSetAny(val) { let best = null; (val.sets || []).forEach(st => { const kg = num(st.kg), r = num(st.reps); if ((st.ok || r) && kg > 0 && r > 0 && r <= 20) { const e = e1rm(kg, r); if (!best || e > best.e) best = { e, kg, reps: r }; } }); return best; }
+function liftSeries(name) {
+  const k = liftKey(name), by = new Map();
+  allVals(o => o.lift && liftKey(o.name) === k).forEach(({ log, o }) => {
+    const b = bestSetAny(o); if (!b) return;
+    const top = Math.max.apply(null, (o.sets || []).filter(st => (st.ok || num(st.reps)) && num(st.kg) > 0).map(st => num(st.kg)));
+    const cur = by.get(log.date) || { date: log.date, top: 0, e: 0, b };
+    cur.top = Math.max(cur.top, top); if (b.e > cur.e) { cur.e = b.e; cur.b = b; } by.set(log.date, cur);
+  });
+  return Array.from(by.values()).sort((a, b) => a.date < b.date ? -1 : 1);
+}
+function cardioNames() { const s = new Map(); allVals(o => o.cardio && (num(o.dist) || parseTime(o.time))).forEach(({ o }) => s.set(normT(o.name).toLowerCase(), normT(o.name) || "Cardio")); return Array.from(s.values()); }
+function cardioSeries(name) {
+  const k = normT(name).toLowerCase();
+  return allVals(o => o.cardio && normT(o.name).toLowerCase() === k).map(({ log, o }) => { const d = num(o.dist), t = parseTime(o.time); return { date: log.date, dist: d, time: t, pace: d && t ? t / d : null, load: num(o.load) }; }).filter(x => x.dist || x.time);
+}
+function fieldNames() { const s = new Set(); allVals(o => o.fields).forEach(({ o }) => Object.keys(o.f || {}).forEach(l => { if (num(o.f[l]) != null) s.add(l); })); return Array.from(s); }
+function sessionsOn(date) { return Object.values(DB.logs).filter(x => x && x.date === date && x.done && x.key.indexOf("day:") !== 0).length; }
+function viewProgress(v) {
+  v.append(h("h1", { text: "Progress" }));
+  const today = todayISO(), doneLogs = Object.values(DB.logs).filter(x => x && x.done && isISO(x.date) && x.date <= today && x.key.indexOf("day:") !== 0);
+  const inDays = n => doneLogs.filter(x => dnum(x.date) > dnum(today) - n).length;
+  let streak = 0; for (let w = 0; w < 104; w++) { const a = dnum(today) - 7 * w - 6, b = dnum(today) - 7 * w; if (doneLogs.some(x => dnum(x.date) >= a && dnum(x.date) <= b)) streak++; else break; }
+  v.append(h("div", { class: "stats" }, h("div", { class: "stat" }, h("b", { text: String(inDays(7)) }), h("span", { text: (inDays(7) === 1 ? "session" : "sessions") + ", last 7 days" })),
+    h("div", { class: "stat" }, h("b", { text: String(inDays(28)) }), h("span", { text: "last 28 days" })), h("div", { class: "stat" }, h("b", { text: String(streak) }), h("span", { text: streak === 1 ? "week in a row" : "weeks in a row" }))));
+  v.append(calendarCard());
+  v.append(prCard());
+  // lifts
+  const ln = liftNames();
+  if (ln.length) {
+    if (ln.indexOf(ui.lift) < 0) ui.lift = ln[0];
+    const S = liftSeries(ui.lift), est = ui.pv === "e1rm", rm = num(DB.rm[liftKey(ui.lift)]);
+    const pts = S.map(x => ({ x: fmtShort(x.date), y: est ? x.e : x.top, sub: fmtKg(x.b.kg) + " x " + x.b.reps }));
+    const pick = h("select", { class: "in", "aria-label": "Lift" }, ln.map(n => h("option", { value: n }, n))); pick.value = ui.lift; pick.addEventListener("change", () => { ui.lift = pick.value; render(); });
+    const c = lineChart(pts, { title: "Lifts: " + ui.lift, sub: est ? "Estimated 1RM from your best set each day (SASR load table)" : "Heaviest set each day", yfmt: y => fmtKg(Math.round(y * 10) / 10) + " " + U(), ref: est && rm ? rm : null, refLabel: "1RM " + fmtKg(rm) });
+    c.insertBefore(h("div", { class: "stack" }, pick, seg([["kg", "Heaviest set"], ["e1rm", "Est. 1RM"]], ui.pv, k => { ui.pv = k; render(); }, "Measure")), c.children[1]);
+    v.append(c);
+  } else v.append(emptyChart("Lifts", "Tick a set on any lift and its chart starts here."));
+  // cardio
+  const cn = cardioNames();
+  if (cn.length) {
+    if (cn.indexOf(ui.cardio) < 0) ui.cardio = cn[0];
+    const m = ui.cm || "dist", S = cardioSeries(ui.cardio).filter(x => m === "dist" ? x.dist : m === "pace" ? x.pace : x.time);
+    const pick = h("select", { class: "in", "aria-label": "Activity" }, cn.map(n => h("option", { value: n }, n))); pick.value = ui.cardio; pick.addEventListener("change", () => { ui.cardio = pick.value; render(); });
+    const c = S.length ? lineChart(S.map(x => ({ x: fmtShort(x.date), y: m === "dist" ? x.dist : m === "pace" ? x.pace : x.time, sub: x.load ? x.load + " " + U() : "" })), { title: "Cardio: " + ui.cardio, sub: m === "pace" ? "Pace per " + DU() + " (lower is faster)" : m === "dist" ? "Distance" : "Time", yfmt: y => m === "dist" ? (Math.round(y * 10) / 10) + " " + DU() : fmtMin(y) })
+      : emptyChart("Cardio: " + ui.cardio, "No " + (m === "pace" ? "distance and time pairs" : m) + " logged yet.");
+    c.insertBefore(h("div", { class: "stack" }, pick, seg([["dist", "Distance"], ["time", "Time"], ["pace", "Pace"]], m, k => { ui.cm = k; render(); }, "Measure")), c.children[1]);
+    v.append(c);
+  }
+  // logged fields
+  const fn = fieldNames();
+  if (fn.length) {
+    if (fn.indexOf(ui.fld) < 0) ui.fld = fn[0];
+    const pts = allVals(o => o.fields && o.f && num(o.f[ui.fld]) != null).map(({ log, o }) => ({ x: fmtShort(log.date), y: num(o.f[ui.fld]), sub: log.title }));
+    const pick = h("select", { class: "in", "aria-label": "Field" }, fn.map(n => h("option", { value: n }, n))); pick.value = ui.fld; pick.addEventListener("change", () => { ui.fld = pick.value; render(); });
+    const c = lineChart(pts, { title: "Logged: " + ui.fld, sub: "Every number you've entered for it" }); c.insertBefore(pick, c.children[1]); v.append(c);
+  }
+  v.append(bodyCard());
+  v.append(weeksChart());
+  const subs = logsByDate().filter(x => x.sub && (x.sub.what || x.sub.type || x.sub.notes));
+  if (subs.length) v.append(h("div", { class: "card stack" }, h("h2", { text: "What you did instead" }), h("div", { class: "tw" }, h("table", { class: "bm" }, h("tr", null, ["Day", "What", "Min", DU(), U(), "Counted"].map(t => h("th", { text: t }))),
+    subs.slice(-25).reverse().map(x => h("tr", null, [fmtShort(x.date), x.sub.type === SUB_REST ? "Rest" + (x.sub.notes ? ": " + x.sub.notes : "") : (x.sub.what || "") + (x.sub.type ? " (" + x.sub.type + ")" : ""), x.sub.mins || "", x.sub.km || "", x.sub.kg || "", x.done ? "Yes" : "No"].map(c => h("td", { text: String(c) }))))))));
+}
+function calendarCard() {
+  const today = todayISO(), months = ui.calm || 3, box = h("div", { class: "cal", role: "grid", "aria-label": "Days trained" });
+  ["M", "T", "W", "T", "F", "S", "S"].forEach(d => box.append(h("span", { class: "dh", text: d, "aria-hidden": "true" })));
+  const t = new Date(dnum(today) * 864e5); let y = t.getUTCFullYear(), m = t.getUTCMonth() - (months - 1);
+  while (m < 0) { m += 12; y--; }
+  for (let i = 0; i < months; i++) {
+    const first = y + "-" + pad(m + 1) + "-01", days = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+    box.append(h("div", { class: "mo", text: new Date(Date.UTC(y, m, 1)).toLocaleDateString(undefined, { month: "long", year: "numeric", timeZone: "UTC" }) }));
+    for (let b = 0; b < (dow(first) + 6) % 7; b++) box.append(h("span"));
+    for (let dd = 1; dd <= days; dd++) {
+      const date = y + "-" + pad(m + 1) + "-" + pad(dd), n = sessionsOn(date), aw = awayOf(date);
+      box.append(h("button", { type: "button", class: (n >= 2 ? "l2" : n ? "l1" : "") + (aw && !n ? " away" : "") + (date === today ? " today" : ""), "aria-label": fmt(date) + ": " + (n ? plural(n, "session") + " done" : aw ? "away" : "nothing logged"), disabled: date > today ? true : null,
+        onclick: () => { ui.sel = date; go("today"); } }, String(dd)));
+    }
+    m++; if (m > 11) { m = 0; y++; }
+  }
+  return h("div", { class: "card stack" }, h("h2", { text: "Days trained" }), h("p", { class: "small", text: "Lighter: one session done. Darker: two or more. Hatched: away." }), box,
+    months < 12 ? h("button", { type: "button", class: "btn ghost sm", onclick: () => { ui.calm = 12; render(); } }, "Show the last 12 months") : null);
+}
+function prCard() {
+  const rows = [];
+  liftNames().forEach(n => {
+    const S = liftSeries(n); if (!S.length) return;
+    const be = S.reduce((a, x) => x.e > a.e ? x : a, S[0]), hv = S.reduce((a, x) => x.top > a.top ? x : a, S[0]);
+    rows.push(h("div", { class: "p" }, h("span", null, h("b", { text: n })), h("b", { class: "pr", text: fmtKg(Math.round(be.e * 10) / 10) + " " + U() + " est. 1RM" }),
+      h("span", { class: "small", text: "Best set " + fmtKg(be.b.kg) + " x " + be.b.reps + " on " + fmtShort(be.date) + ". Heaviest " + fmtKg(hv.top) + " " + U() + " on " + fmtShort(hv.date) + "." })));
+  });
+  cardioNames().forEach(n => {
+    const S = cardioSeries(n), far = S.filter(x => x.dist).sort((a, b) => b.dist - a.dist)[0], fast = S.filter(x => x.pace && x.dist >= 1).sort((a, b) => a.pace - b.pace)[0];
+    if (!far && !fast) return;
+    rows.push(h("div", { class: "p" }, h("span", null, h("b", { text: n })), h("b", { class: "pr", text: far ? (Math.round(far.dist * 10) / 10) + " " + DU() + " longest" : fmtMin(fast.pace) + " /" + DU() }),
+      h("span", { class: "small", text: [far ? "Longest on " + fmtShort(far.date) : "", fast ? "fastest pace " + fmtMin(fast.pace) + " per " + DU() + " (" + (Math.round(fast.dist * 10) / 10) + " " + DU() + ", " + fmtShort(fast.date) + ")" : ""].filter(Boolean).join(", ") + "." })));
+  });
+  return rows.length ? h("div", { class: "card stack" }, h("h2", { text: "Personal bests" }), h("div", { class: "prs" }, rows)) : emptyChart("Personal bests", "Your best lifts, longest efforts and fastest paces collect here as you log.");
+}
+function bodyCard() {
+  const ms = (DB.set.measures || []).filter(Boolean), today = todayISO(), date = ui.bdate || today, cur = DB.body[date] || {};
+  const box = h("div", { class: "card stack" }, h("h2", { text: "Body" }));
+  if (!ms.length) { box.append(h("p", { class: "small", text: "Add measurements to track in Setup." })); return box; }
+  const di = h("input", { class: "in", type: "date", value: date }); di.addEventListener("change", () => { if (isISO(di.value)) { ui.bdate = di.value; render(); } });
+  box.append(field("Date", di), h("div", { class: "flds" }, ms.map(m => field(m + (/weight/i.test(m) ? " (" + U() + ")" : ""), inp(cur[m], x => { DB.body[date] = DB.body[date] || {}; if (x === "") delete DB.body[date][m]; else DB.body[date][m] = x; if (!Object.keys(DB.body[date]).length) delete DB.body[date]; save(); }, { im: "decimal" })))));
+  const have = ms.filter(m => Object.keys(DB.body).some(d => num(DB.body[d][m]) != null));
+  if (have.length) {
+    if (have.indexOf(ui.meas) < 0) ui.meas = have[0];
+    const pts = Object.keys(DB.body).sort().filter(d => num(DB.body[d][ui.meas]) != null).map(d => ({ x: fmtShort(d), y: num(DB.body[d][ui.meas]) }));
+    const pick = seg(have.map(m => [m, m]), ui.meas, k => { ui.meas = k; render(); }, "Measurement");
+    const c = lineChart(pts, { title: ui.meas, sub: plural(pts.length, "entry", "entries") }); c.insertBefore(pick, c.children[1]); box.append(c);
+  }
+  return box;
+}
+function weeksChart() {
+  const today = todayISO(), pts = [];
+  for (let w = 11; w >= 0; w--) {
+    const end = dnum(today) - 7 * w, start = end - 6;
+    const n = Object.values(DB.logs).filter(x => x && x.done && isISO(x.date) && dnum(x.date) >= start && dnum(x.date) <= end && x.key.indexOf("day:") !== 0).length;
+    pts.push({ x: fmtShort(fromNum(start)), y: n, sub: "week to " + fmtShort(fromNum(end)) });
+  }
+  return pts.some(p => p.y) ? barChart(pts, { title: "Sessions a week", sub: "Last 12 weeks", yfmt: y => String(Math.round(y)) }) : emptyChart("Sessions a week", "Mark sessions done and your weekly count shows here.");
+}
+
+/* ---------------- setup ---------------- */
+function viewSetup(v) {
+  const S = DB.set;
+  v.append(h("h1", { text: "Setup" }));
+  if (!storeOK) v.append(h("div", { class: "banner warn", text: "This browser isn't saving. Private browsing blocks it. Export a backup now and open Askesis in a normal window." }));
+  // units and gym
+  v.append(h("div", { class: "card stack" }, h("h2", { text: "Units and gym" }),
+    h("div", { class: "flds" }, h("div", { class: "f" }, h("span", { class: "fl", text: "Weight" }), seg([["kg", "kg"], ["lb", "lb"]], U(), k => { S.units = k; if (k === "lb" && S.step === 2.5) S.step = 5; if (k === "kg" && S.step === 5) S.step = 2.5; save(); render(); }, "Weight unit")),
+      h("div", { class: "f" }, h("span", { class: "fl", text: "Distance" }), seg([["km", "km"], ["mi", "mi"]], DU(), k => { S.dist = k; save(); render(); }, "Distance unit"))),
+    h("div", { class: "flds" }, field("Smallest jump (" + U() + ")", inp(S.step, x => { S.step = num(x) || S.step; save(); }, { im: "decimal" }), "Weights round to this."),
+      field("Default rest", inp(fmtMin((num(S.rest) || 0) / 60), x => { const m = parseTime(x); if (m != null) { S.rest = Math.round(String(x).indexOf(":") >= 0 ? m * 60 : m); save(); } }, { ph: "1:30" }), "Starts after you tick a set."),
+      field("Bar (" + U() + ")", inp(S.bar, x => { S.bar = num(x) || 0; save(); }, { im: "decimal" })),
+      field("Plates you have (" + U() + ")", inp((S.plates || []).join(", "), x => { S.plates = x.split(/[,\s]+/).map(Number).filter(n => n > 0); save(); }, { ph: "25, 20, 15, 10, 5, 2.5, 1.25" })))));
+  v.append(awayCard());
+  v.append(rmCard());
+  // body measures
+  const ms = h("div", { class: "stack" });
+  (S.measures || []).forEach((m, i) => ms.append(h("div", { class: "row", style: "flex-wrap:nowrap" }, inp(m, x => { S.measures[i] = x; save(); }, { label: "Measurement " + (i + 1) }), h("button", { type: "button", class: "mini-btn del", "aria-label": "Remove " + m, onclick: () => { S.measures.splice(i, 1); save(); render(); } }, "×"))));
+  v.append(h("div", { class: "card stack" }, h("h2", { text: "Body measurements" }), h("p", { class: "small", text: "What you track in Progress, Body." }), ms, h("button", { type: "button", class: "btn ghost sm", onclick: () => { S.measures.push(""); save(); render(); } }, "+ Measurement")));
+  v.append(lookCard());
+  v.append(h("div", { class: "card stack" }, h("h2", { text: "Put it on your home screen" }),
+    h("p", { text: "iPhone: open this page in Safari, tap Share, then Add to Home Screen. Android: open it in Chrome, tap the menu, then Install app or Add to Home screen." }),
+    h("p", { class: "small", text: "It then opens full screen and works offline after the first visit." })));
+  // backup
+  const file = h("input", { type: "file", accept: "application/json,.json", class: "hidden" });
+  file.addEventListener("change", () => readFile(file, x => { if (x && x.db) restoreBackup(x); else if (x && x.prog) { ui.incoming = normProg(x.prog); go("today"); } else toast("That file isn't an Askesis backup."); }));
+  const nLogs = Object.keys(DB.logs).length;
+  v.append(h("div", { class: "card stack" }, h("h2", { text: "Backup" }),
+    h("p", { text: "Your program and " + plural(nLogs, "log entry", "log entries") + " live in this browser only. Clearing site data, or a new phone, loses them. Save a backup now and then, and keep it somewhere safe." }),
+    h("button", { type: "button", class: "btn", onclick: () => { downloadJSON({ app: "askesis", kind: "backup", v: 1, saved: new Date().toISOString(), db: DB }, "askesis-backup-" + todayISO() + ".json"); } }, "Save a backup"),
+    h("button", { type: "button", class: "btn ghost", onclick: () => file.click() }, "Restore from a backup"), file));
+  v.append(h("div", { class: "card stack" }, h("h2", { text: "Erase" }), h("p", { class: "small", text: "Deletes your program, logs, 1RMs and measurements from this browser. Save a backup first if you might want them." }),
+    twoTap("Erase everything", "Tap again to erase everything", () => { DB = blankDB(); saveNow(); ui.sel = null; ui.b = null; toast("Erased."); go("today"); })));
+  v.append(h("div", { class: "card stack" }, h("h2", { text: "About" }),
+    h("p", { class: "small", text: "Askesis (ἄσκησις) is Greek for training. Musonius Rufus, a Roman Stoic of the first century, taught that since a person is body and soul, we should train both." }),
+    h("p", { class: "small", text: "1RM estimates use the SASR load-to-reps table (1 rep 100%, 5 reps 85%, 10 reps 75%, 15 reps 65%). No account, no tracking, no server: the app is a page and your data stays on your device." })));
+}
+function restoreBackup(x) {
+  if (!confirm("Replace everything in this browser with the backup from " + (x.saved ? fmt(x.saved.slice(0, 10), { year: "numeric" }) : "that file") + "?")) return;
+  DB = normDB(x.db); saveNow(); ui.sel = null; ui.b = null; ui.flash = "Backup restored."; go("today");
+}
+function awayCard() {
+  const box = h("div", { class: "card stack" }, h("h2", { text: "Away dates" }),
+    h("p", { class: "small", text: "Leave, courses, travel. Those days keep the plan, open with a 'What you did instead' entry, and stay out of your missed list." }));
+  (DB.set.away || []).slice().sort((a, b) => a.from < b.from ? -1 : 1).forEach(a => box.append(h("div", { class: "awrow" }, h("div", null, h("b", { text: a.label || "Away" }), h("div", { class: "small", text: fmt(a.from) + " to " + fmt(a.to) })),
+    h("button", { type: "button", class: "mini-btn del", onclick: () => { DB.set.away = DB.set.away.filter(x => x !== a); save(); render(); } }, "Remove"))));
+  const f = h("input", { class: "in", type: "date" }), t = h("input", { class: "in", type: "date" }), l = inp("", () => {}, { ph: "Annual leave" }), msg = h("p", { class: "small", role: "alert" });
+  box.append(h("div", { class: "flds" }, field("From", f), field("To", t)), field("Label", l), msg,
+    h("button", { type: "button", class: "btn ghost", onclick: () => { const a = f.value, b = t.value || f.value; if (!isISO(a) || !isISO(b) || b < a) { msg.textContent = "Pick a start date and an end date on or after it."; return; } DB.set.away.push({ from: a, to: b, label: normT(l.value) || "Away" }); save(); render(); } }, "Add away dates"));
+  return box;
+}
+function rmCard() {
+  const names = new Map(); LIFT_NAMES().forEach(n => names.set(liftKey(n), n)); Object.keys(DB.rm).forEach(k => { if (!names.has(k)) names.set(k, k); });
+  const box = h("div", { class: "card stack" }, h("h2", { text: "1RMs" }), h("p", { class: "small", text: "Lifts set as % of 1RM use these. Ticking a set updates them on its own, only upward, from the SASR load table; a lower estimate offers a 'Use as 1RM' button instead. Type here to set one yourself." }));
+  if (!names.size) { box.append(h("div", { class: "empty", text: "Add lifts to your program and they list here." })); return box; }
+  names.forEach((n, k) => {
+    const sr = DB.rmsrc[k], note = h("span", { class: "small", text: DB.rm[k] && sr && sr.kg != null ? "From " + fmtKg(sr.kg) + " x " + sr.reps + (isISO(sr.date) ? " on " + fmtShort(sr.date) : "") : DB.rm[k] ? "Entered by you" : "Not set" });
+    box.append(h("div", { class: "awrow" }, h("div", null, h("b", { text: n }), h("div", null, note)), h("div", { style: "width:110px" }, inp(DB.rm[k] != null ? fmtKg(DB.rm[k]) : "", x => { const y = num(x); if (y) { DB.rm[k] = y; DB.rmsrc[k] = { date: todayISO() }; } else { delete DB.rm[k]; delete DB.rmsrc[k]; } note.textContent = y ? "Entered by you" : "Not set"; save(); }, { im: "decimal", label: n + " 1RM", ph: U() }))));
+  });
+  return box;
+}
+function lookCard() {
+  const L = DB.set.look, box = h("div", { class: "card stack" }, h("h2", { text: "Look" }));
+  const set = (k, val) => { L[k] = val; save(); applyLook(); render(); };
+  box.append(h("div", { class: "f" }, h("span", { class: "fl", text: "Light or dark" }), seg([["auto", "Match phone"], ["light", "Light"], ["dark", "Dark"]], L.mode || "auto", k => set("mode", k), "Light or dark")),
+    h("div", { class: "f" }, h("span", { class: "fl", text: "Accent: " + (ACC[L.acc] || ACC.verdigris)[0] }), h("div", { class: "swatches" }, Object.keys(ACC).map(k => h("button", { type: "button", class: "sw", "aria-label": ACC[k][0], title: ACC[k][0], "aria-pressed": String((L.acc || "verdigris") === k), style: "--swl:" + ACC[k][1] + ";--swd:" + ACC[k][2], onclick: () => set("acc", k) })))));
+  const bg = (ACC[L.acc] || ACC.verdigris)[1], src = iconSrc();
+  const opt = (k, lab, img) => h("button", { type: "button", class: "icopt", "aria-pressed": String((L.icon || "phi") === k), onclick: () => set("icon", k) }, img, lab);
+  const grid = h("div", { class: "icons" }, ICONS.map(([k, lab]) => opt(k, lab, h("img", { alt: "", src: drawIcon(k, 120, false, bg).toDataURL("image/png") }))));
+  if (src) grid.append(opt("custom", "Your picture", h("img", { alt: "", src })));
+  const file = h("input", { type: "file", accept: "image/*", class: "hidden" });
+  file.addEventListener("change", () => {
+    const f = file.files && file.files[0]; if (!f) return;
+    const url = URL.createObjectURL(f), im = new Image();
+    im.onload = () => { const c = document.createElement("canvas"); c.width = c.height = 512; const g = c.getContext("2d"); g.fillStyle = bg; g.fillRect(0, 0, 512, 512);
+      const sc = Math.max(512 / im.naturalWidth, 512 / im.naturalHeight), w = im.naturalWidth * sc, hh = im.naturalHeight * sc; g.drawImage(im, (512 - w) / 2, (512 - hh) / 2, w, hh); URL.revokeObjectURL(url);
+      try { localStorage.setItem(ICONK, c.toDataURL("image/jpeg", 0.9)); } catch (e) { toast("Not enough space for that picture. Try a smaller one."); return; }
+      iconImg = null; iconSig = ""; set("icon", "custom"); };
+    im.onerror = () => { URL.revokeObjectURL(url); toast("That file didn't open as a picture."); };
+    im.src = url;
+  });
+  grid.append(h("button", { type: "button", class: "icopt", onclick: () => file.click() }, h("span", { class: "icup", "aria-hidden": "true" }, "+"), src ? "New picture" : "Your picture"));
+  box.append(h("h3", { text: "Home screen icon" }), grid, file, h("p", { class: "small", text: "Icons use your accent colour. Your phone keeps the icon it had when you added the app: remove it from the home screen and add it again to see a new one. Your data stays." }));
+  return box;
+}
+
+/* ---------------- starter programs ---------------- */
+const T = {
+  L: (name, sets, reps, mode, load, rule, inc, rest) => ({ id: uid(), type: "lift", name, sets: String(sets), reps: String(reps), mode: mode || "kg", load: load || "", rule: rule || "none", inc: inc || "", rest: rest || "", hold: false }),
+  C: (name, desc, dist, time, load, hold) => ({ id: uid(), type: "cardio", name, desc: desc || "", dist: dist || "", time: time || "", load: load || "", hold: !!hold }),
+  X: (name, rounds, rest, rows) => ({ id: uid(), type: "list", name, rounds: String(rounds), rest: rest || "", rows: rows.map(r => ({ name: r[0], reps: r[1], load: r[2] || "" })), hold: false }),
+  F: labels => ({ id: uid(), type: "fields", labels }),
+  N: text => ({ id: uid(), type: "note", text }),
+  S: (title, type, notes, items) => ({ id: uid(), title, type, notes: notes || "", items }),
+  D: (label, sessions) => ({ rest: !sessions || !sessions.length, label: label || "", sessions: sessions || [] }),
+  P: (name, len, reps, days) => ({ id: uid(), name, len, reps, days, over: {} })
+};
+const WEEK = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+const TEMPLATES = [
+  { name: "Blank week", blurb: "Seven empty days that repeat. Add your own sessions.", make: () => ({ name: "My program", phases: [T.P("Phase 1", 7, 8, WEEK.map(d => T.D(d)))] }) },
+  { name: "Full body, three days a week", blurb: "Eight weeks. Monday, Wednesday, Friday. Add weight each time you make every rep. Start it on a Monday.", make: () => {
+    const A = () => T.S("Full body A", "strength", "Warm up with lighter sets of the first lift.", [T.L("Back squat", 3, 5, "kg", "", "linear", "2.5", "2:30"), T.L("Bench press", 3, 5, "kg", "", "linear", "2.5", "2:30"), T.L("Barbell row", 3, 8, "kg", "", "linear", "2.5", "1:30")]);
+    const B = () => T.S("Full body B", "strength", "", [T.L("Deadlift", 1, 5, "kg", "", "linear", "5", "3:00"), T.L("Overhead press", 3, 5, "kg", "", "linear", "2.5", "2:30"), T.L("Pull-ups", 3, "6-10", "free", "", "none", "", "1:30")]);
+    const C = () => T.S("Full body C", "strength", "", [T.L("Back squat", 3, 5, "kg", "", "linear", "2.5", "2:30"), T.L("Bench press", 3, 5, "kg", "", "linear", "2.5", "2:30"), T.L("Chin-ups", 3, "6-10", "free", "", "none", "", "1:30")]);
+    return { name: "Full body, 3 days", note: "First session: pick weights you could lift 2 or 3 more times. After that the app adds weight whenever you make every rep.", phases: [T.P("Build", 7, 8, [T.D("Monday", [A()]), T.D("Tuesday"), T.D("Wednesday", [B()]), T.D("Thursday"), T.D("Friday", [C()]), T.D("Saturday"), T.D("Sunday")])] };
+  } },
+  { name: "Upper / lower, four days", blurb: "Eight weeks of 8 to 12 reps. Same weight until every set hits 12, then add weight.", make: () => {
+    const up = t => T.S("Upper " + t, "strength", "", [T.L(t === "A" ? "Bench press" : "Incline dumbbell press", 3, "8-12", "kg", "", "double", "2.5", "2:00"), T.L(t === "A" ? "Barbell row" : "Lat pulldown", 3, "8-12", "kg", "", "double", "2.5", "1:30"), T.L(t === "A" ? "Overhead press" : "Dumbbell shoulder press", 3, "8-12", "kg", "", "double", "2", "1:30"), T.L("Curl", 2, "10-15", "kg", "", "double", "1", "1:00")]);
+    const lo = t => T.S("Lower " + t, "strength", "", [T.L(t === "A" ? "Back squat" : "Deadlift", 3, t === "A" ? "8-12" : "5-8", "kg", "", "double", "2.5", "2:30"), T.L(t === "A" ? "Romanian deadlift" : "Front squat", 3, "8-12", "kg", "", "double", "2.5", "2:00"), T.L("Walking lunge", 2, "10-12", "kg", "", "double", "2", "1:30"), T.L("Calf raise", 3, "12-15", "kg", "", "double", "2.5", "1:00")]);
+    return { name: "Upper / lower", phases: [T.P("Hypertrophy", 7, 8, [T.D("Monday", [up("A")]), T.D("Tuesday", [lo("A")]), T.D("Wednesday"), T.D("Thursday", [up("B")]), T.D("Friday", [lo("B")]), T.D("Saturday"), T.D("Sunday")])] };
+  } },
+  { name: "Strength by percentages", blurb: "Four-week waves off your 1RM: 8s, 6s, 4s, then a light week. Enter your 1RMs in Setup first.", make: () => {
+    const lift = n => T.L(n, "4, 4, 3, 3", "8, 6, 4, 5", "pct", "65-70, 70-75, 80-85, 55-60", "none", "", "2:30");
+    return { name: "Percentage waves", note: "Week 4 is light on purpose. Run the phase again for another wave once your 1RMs update.", phases: [T.P("Wave", 7, 4, [T.D("Monday", [T.S("Squat and bench", "strength", "", [lift("Back squat"), lift("Bench press")])]), T.D("Tuesday"), T.D("Wednesday"), T.D("Thursday", [T.S("Deadlift and press", "strength", "", [lift("Deadlift"), lift("Overhead press")])]), T.D("Friday"), T.D("Saturday"), T.D("Sunday")])] };
+  } },
+  { name: "4 on, 4 off roster", blurb: "An 8-day cycle for shift work: strength, intervals, a ruck that only steps up when you finish it, swim, circuit. Six cycles.", make: () => {
+    const sA = T.S("Strength A", "strength", "", [T.L("Back squat", 3, 6, "kg", "", "linear", "2.5", "2:30"), T.L("Bench press", 3, 6, "kg", "", "linear", "2.5", "2:30"), T.L("Pull-ups", 3, "6-10", "free", "", "none", "", "1:30")]);
+    const sB = T.S("Strength B", "strength", "", [T.L("Deadlift", 3, 5, "kg", "", "linear", "5", "3:00"), T.L("Overhead press", 3, 6, "kg", "", "linear", "2.5", "2:00"), T.L("Dumbbell row", 3, 10, "kg", "", "double", "2", "1:30")]);
+    const run = T.S("Intervals", "run", "Warm up 10 minutes easy first.", [T.C("Run", "Repeats at a hard, even pace with 2 minutes easy between.", "", "", "", false), T.F(["Repeats", "Average split"])]);
+    const ruck = T.S("Ruck", "ruck", "Walk only. Boots you'd wear on the job.", [T.C("Ruck", "Steady walking pace.", "6, 8, 10, 12, 14, 16", "", "15, 15, 18, 20, 20, 22", true)]);
+    const swim = T.S("Swim", "swim", "", [T.C("Swim", "Continuous, any stroke.", "0.8, 1, 1.2, 1.4, 1.5, 1.6", "", "", false)]);
+    const circ = T.S("Circuit", "cond", "", [T.X("Circuit", 4, "1:00", [["Burpees", "10", ""], ["Kettlebell swing", "15", "24kg KB"], ["Push-ups", "15", ""], ["Bear crawl", "20m", ""]])]);
+    return { name: "4 on, 4 off", note: "Day 1 is the first day of your four on. The ruck holds its distance and load until you complete it.", phases: [T.P("Base", 8, 6, [T.D("Shift 1", [sA]), T.D("Shift 2", [run]), T.D("Shift 3", [sB]), T.D("Shift 4"), T.D("Off 1", [ruck]), T.D("Off 2", [swim]), T.D("Off 3", [circ]), T.D("Off 4")])] };
+  } },
+  { name: "Run and ruck base", blurb: "Eight weeks: an easy run, intervals, a long run and a ruck. The long run and ruck only step up when you finish them.", make: () => ({
+    name: "Run and ruck base", phases: [T.P("Base", 7, 8, [T.D("Monday"),
+      T.D("Tuesday", [T.S("Easy run", "run", "Conversational pace.", [T.C("Run", "", "5, 5, 6, 6, 7, 7, 8, 8", "", "", false)])]), T.D("Wednesday"),
+      T.D("Thursday", [T.S("Intervals", "run", "Warm up 10 minutes first.", [T.C("Run", "4-6 x 800 m hard, 2 min easy jog between.", "", "", "", false), T.F(["Repeats", "Average split"])])]), T.D("Friday"),
+      T.D("Saturday", [T.S("Long run", "run", "", [T.C("Run", "Easy and steady.", "8, 9, 10, 11, 12, 13, 14, 16", "", "", true)])]),
+      T.D("Sunday", [T.S("Ruck", "ruck", "Walk only.", [T.C("Ruck", "", "5, 6, 7, 8, 9, 10, 11, 12", "", "10, 10, 12, 12, 15, 15, 18, 18", true)])])])]
+  }) }
+];
+
+/* ---------------- tabs and render ---------------- */
+const VIEWS = { today: viewDay, plan: viewPlan, build: viewBuild, progress: viewProgress, setup: viewSetup };
+function render() {
+  applyLook();
+  $$("nav.tabs button").forEach(b => { if (b.dataset.tab === ui.tab) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current"); });
+  $("#pname").textContent = DB.prog ? DB.prog.name : "";
+  const v = $("#view"); v.innerHTML = "";
+  (VIEWS[ui.tab] || viewDay)(v);
+  renderStrip();
+}
+function go(tab) { ui.tab = tab; if (tab !== "plan") ui.pc = null; if (tab !== "today") ui.sub = null; render(); window.scrollTo(0, 0); }
+$$("[data-tab]").forEach(b => b.addEventListener("click", () => {
+  const t = b.dataset.tab;
+  if (t === ui.tab) { if (t === "today") ui.sel = null; if (t === "plan") ui.pc = null; if (t === "build") ui.b = null; }
+  go(t);
+}));
+$$("#timer button").forEach(b => b.addEventListener("click", () => {
+  const t = b.dataset.t; if (!TMR) return;
+  if (t === "x") return stopTimer();
+  TMR.end += (+t) * 1000; TMR.total = Math.max(TMR.total, Math.ceil((TMR.end - Date.now()) / 1000)); TMR.rang = false; tickTimer();
+}));
+if (typeof window.__askesisTest === "function") window.__askesisTest({ get DB() { return DB; }, set DB(x) { DB = x; }, ui, render, go, instAt, resolveDay, liftPlan, stepOf, normProg, packProg, unpackProg, TEMPLATES, adoptProgram, saveNow, e1rm });
+load();
+render();
+checkHash();
+window.addEventListener("hashchange", checkHash);
+if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("sw.js").catch(() => {});
+})();
+// Askesis service worker: network first for the app's own files, so updates arrive; cached copy when offline.
+const CACHE = "askesis-__VER__";
+const CORE = ["./", "index.html", "app.js", "style.css", "manifest.webmanifest", "icons/icon-180.png", "icons/icon-192.png", "icons/icon-512.png", "icons/icon-512-maskable.png", "fonts/marcellus-400.woff2", "fonts/atkinson-400.woff2", "fonts/atkinson-700.woff2", "fonts/atkinson-400-italic.woff2"];
+self.addEventListener("install", e => { e.waitUntil(caches.open(CACHE).then(c => Promise.all(CORE.map(u => c.add(u).catch(() => null))))); self.skipWaiting(); });
+self.addEventListener("activate", e => { e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim())); });
+self.addEventListener("fetch", e => {
+  const r = e.request; if (r.method !== "GET") return;
+  const u = new URL(r.url);
+  if (u.origin === location.origin) {
+    e.respondWith(fetch(r).then(res => { const cp = res.clone(); caches.open(CACHE).then(c => c.put(r, cp)); return res; }).catch(() => caches.match(r, { ignoreSearch: true }).then(m => m || caches.match("index.html"))));
+  }
+});
