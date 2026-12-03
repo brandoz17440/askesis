@@ -941,8 +941,7 @@ function viewWelcome(v) {
   v.append(h("div", { class: "hero" },
     h("span", { class: "phiw", "aria-hidden": "true", html: '<svg class="phi" viewBox="0 0 24 24"><ellipse cx="12" cy="12" rx="6" ry="5"/><path d="M12 3.5v17M9.8 3.5h4.4M9.8 20.5h4.4"/></svg>' }),
     h("h1", { text: "Askesis" }),
-    h("p", { text: "Greek for training. The Stoic Musonius Rufus taught that we are body and soul, so we train both. Build your program here, then log every session on your phone." }),
-    DB.prog ? null : h("p", { class: "small", text: "Everything stays in this browser on this device. Back it up from Setup." })));
+    h("p", { text: "Greek for training. The Stoic Musonius Rufus taught that we are body and soul, so we train both." })));
   if (ui.incoming) return viewIncoming(v);
   v.append(h("div", { class: "card stack" }, h("h2", { text: "Build your own" }),
     h("p", { text: "Tell Askesis about you and your goals, then lay out your program: its phases, how many days each cycle runs, and what each day holds." }),
