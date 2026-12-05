@@ -10,13 +10,14 @@ Open the page on your phone, set up your program step by step, and log each sess
 - **Log with a tap.** In a workout each set is a circle. One tap logs the full reps. Tap again to take a rep off. Hold a circle to change that set's reps or weight. Tap the weight to change it for the day and see the plates for each side.
 - **Warm-up sets.** Barbell lifts get warm-up circles: two sets of five with the empty bar, then steps of up to 20 kg (45 lb) to the work weight. Deadlifts and rows start at 40% of it.
 - **Rest timer.** Logging a set starts a timer that counts up and rings at your rest time: one time after a good set, a longer one after a missed set. No rest between warm-up sets, only after the last one.
-- **Misses and deloads.** A miss repeats the weight. Missed sessions in a row at the same weight drop it by a set %, 3 sessions and 10% unless you change them for a lift.
+- **Misses and deloads.** A miss repeats the weight. Missed sessions in a row at the same weight drop it by a set %, 3 sessions and 10% unless you change them in Lift defaults or for one lift.
 - **Finish.** Finish shows the time, sets, weight lifted, any personal bests and each lift's weight for next time.
 - **Cardio the same way.** Interval reps are circles too: tap a rep when it's done, hold it to enter its time or distance. One effort gets a Done circle that logs the plan, a stopwatch, and a lap counter for swims.
 - **Guided setup.** Enter your height, weight, sex, age and heart rates, set your goals, then lay out the program: its phases, how many days each cycle runs and what each day holds. The builder takes it from there.
 - **Goals.** Body targets (weight or any measurement), lift targets (1RM), cardio targets (a distance in a time) and event dates. Progress shows how close you are, and the Today screen counts down to your next event.
 - **Programs of any shape.** Phases of 1 to 42 days, each repeated for as many cycles as you need. Weekly plans, 8-day rosters and 4-week waves all fit.
 - **Changes at three levels.** Edit the phase plan, give one cycle its own version of a day, or change a single date.
+- **One page to build on.** Program lists every day of the cycle. Tap a day to edit it in place. Each exercise is one row: sets, reps and weight; More holds the rest. Set progression, deloads, rest and warm-ups once under Lift defaults, and every lift follows them unless you change that lift.
 - **Lifts that progress.** Fixed weights, % of 1RM, or free choice. Add weight when every rep is made, or use double progression on a rep range. Weights carry over from your last session and scale when the % changes.
 - **Hold on a miss.** Mark an item (a pack march, say) to step up only after you complete it.
 - **Real life.** Swap days (rest days too), add a second session, log what you did instead, record rest and recovery, and mark away dates.
