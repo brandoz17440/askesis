@@ -394,3 +394,15 @@ select.in.n.sp{width:auto;text-align:left;padding:8px 28px 8px 10px;font-weight:
 .addses select.in{flex:1;min-width:180px;min-height:40px;font-size:15px}
 @media (max-width:380px){.strow{grid-template-columns:1fr}.dsum{margin-left:14px}}
 .in.n.cy{width:auto;flex:1 1 150px;text-align:left;padding:8px 10px}
+/* history (no program dates) */
+.hweek h2 .small{font-family:var(--body);font-weight:400;margin-left:4px}
+.hrow{background:var(--surface);border:1px solid var(--line);border-radius:var(--r-m)}
+.hrow>summary{display:grid;grid-template-columns:auto 1fr;gap:10px;align-items:center;padding:10px 12px;cursor:pointer;list-style:none;min-height:52px}
+.hrow>summary::-webkit-details-marker{display:none}
+.hrow[open]>summary{border-bottom:1px solid var(--line)}
+.ht{display:flex;flex-direction:column;min-width:0}
+.hbody{padding:10px 12px 12px}
+.hl{display:grid;grid-template-columns:minmax(90px,auto) 1fr;gap:4px 12px;margin:0;font-size:15px}
+.hl dt{font-weight:700}
+.hl dd{margin:0;font-variant-numeric:tabular-nums}
+.woed{padding:14px}
