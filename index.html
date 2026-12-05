@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>Askesis</title>
 <meta name="description" content="Build your own training program and log every session on your phone.">
-<meta name="theme-color" content="#E8EAE5" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#121618" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#E5E7E2" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0E1213" media="(prefers-color-scheme: dark)">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" type="image/png" href="icons/icon-192.png">
 <link rel="apple-touch-icon" href="icons/icon-180.png">
@@ -15,17 +15,17 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="Askesis">
 <link rel="preload" href="fonts/atkinson-400.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="fonts/marcellus-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/neohellenic-700.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <a class="skip" href="#view">Skip to content</a>
-<header class="top"><div class="in2"><button class="brand" type="button" data-tab="today" aria-label="Askesis, go to today"><svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="12" rx="6" ry="5"/><path d="M12 3.5v17M9.8 3.5h4.4M9.8 20.5h4.4"/></svg>Askesis</button><span id="pname"></span></div></header>
+<header class="top"><div class="in2"><button class="brand" type="button" data-tab="today" aria-label="Askesis, go to today"><svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="12" rx="6" ry="5"/><path d="M12 3.5v17M9.8 3.5h4.4M9.8 20.5h4.4"/></svg>Askesis<span class="gr" lang="grc">ἄσκησις</span></button><span id="pname"></span></div></header>
 <div id="strip" class="strip hidden" aria-label="This cycle"></div>
 <main id="view" tabindex="-1"></main>
-<div id="timer" class="timer hidden" role="timer" aria-live="polite"><div class="tbar"><i></i></div><span class="tt"></span><button type="button" data-t="-15" aria-label="Take 15 seconds off">−15</button><button type="button" data-t="15" aria-label="Add 15 seconds">+15</button><button type="button" data-t="x">Skip</button></div>
+<div id="timer" class="timer hidden" role="timer" aria-live="off" aria-label="Rest timer"><div class="tbar"><i></i></div><div class="tx"><span class="tt"></span><span class="tl2"></span></div><button type="button" data-t="-15" aria-label="Rest 15 seconds less">−15</button><button type="button" data-t="15" aria-label="Rest 15 seconds more">+15</button><button type="button" data-t="x" aria-label="Close the rest timer">✕</button></div>
 <nav class="tabs" aria-label="Sections"><div class="in">
-  <button type="button" data-tab="today"><svg viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15" rx="2"/><path d="M3.5 9.5h17M8 3v4M16 3v4M8 14h3"/></svg>Day</button>
+  <button type="button" data-tab="today"><svg viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15" rx="2"/><path d="M3.5 9.5h17M8 3v4M16 3v4M8 14h3"/></svg>Today</button>
   <button type="button" data-tab="plan"><svg viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11"/><path d="M4 6h1M4 12h1M4 18h1"/></svg>Plan</button>
   <button type="button" data-tab="build"><svg viewBox="0 0 24 24"><path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3z"/><path d="M13.5 6.5l3 3"/></svg>Program</button>
   <button type="button" data-tab="progress"><svg viewBox="0 0 24 24"><path d="M4 19h16"/><path d="M5 15l4-5 4 3 6-7"/></svg>Progress</button>

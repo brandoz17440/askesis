@@ -48,7 +48,7 @@ const normT = v => String(v || "").replace(/\s+/g, " ").trim();
 
 /* ---------------- storage: one JSON document in this browser ---------------- */
 const LSK = "askesis_v1";
-const SET0 = { units: "kg", dist: "km", look: { mode: "auto", acc: "verdigris", icon: "phi" }, rest: 90, bar: 20, step: 2.5,
+const SET0 = { units: "kg", dist: "km", look: { mode: "auto", acc: "verdigris", icon: "phi" }, rest: 90, restMiss: 300, bar: 20, step: 2.5,
   plates: [25, 20, 15, 10, 5, 2.5, 1.25], measures: ["Body weight", "Waist"], away: [] };
 const ME0 = { height: "", sex: "", age: "", rhr: "", mhr: "" };
 function blankDB() { return { v: 2, prog: null, set: clone(SET0), me: clone(ME0), goals: [], logs: {}, rm: {}, rmsrc: {}, body: {}, moves: {}, extra: {}, own: {}, dates: {} }; }
@@ -137,7 +137,7 @@ const ITEM_TYPES = [["lift", "Lift (sets and reps)"], ["cardio", "Cardio: run, s
 function newItem(type) {
   const id = uid();
   switch (type) {
-    case "lift": return { id, type, name: "", sets: "3", reps: "8", mode: "kg", load: "", rule: "none", inc: "", rest: "", hold: false };
+    case "lift": return { id, type, name: "", sets: "3", reps: "8", mode: "kg", load: "", rule: "none", inc: "", rest: "", restMiss: "", dlN: "3", dlPct: "10", wu: "", hold: false };
     case "cardio": return { id, type, sport: "run", name: "", desc: "", how: "steady", dist: "", time: "", load: "", reps: "", per: "dist", rdist: "", rtime: "", rest: "", pool: "", zone: "", hr: false, rpe: false, hold: false };
     case "list": return { id, type, name: "Circuit", rounds: "3", rest: "", rows: [{ name: "", reps: "", load: "" }], hold: false };
     case "fields": return { id, type, labels: ["Time", "Notes"] };
@@ -159,7 +159,8 @@ function normItem(it) {
   }
   if (o.type === "list") o.rows = (Array.isArray(o.rows) ? o.rows : []).map(r => ({ name: String(r.name || ""), reps: String(r.reps || ""), load: String(r.load || "") }));
   if (o.type === "fields") o.labels = (Array.isArray(o.labels) ? o.labels : []).map(String);
-  ["sets", "reps", "load", "inc", "rest", "dist", "time", "rounds", "n", "rdist", "rtime", "pool", "zone"].forEach(k => { if (o[k] != null && typeof o[k] !== "string") o[k] = String(o[k]); });
+  if (o.type === "lift" && ["", "on", "off"].indexOf(o.wu) < 0) o.wu = "";
+  ["sets", "reps", "load", "inc", "rest", "restMiss", "dlN", "dlPct", "dist", "time", "rounds", "n", "rdist", "rtime", "pool", "zone"].forEach(k => { if (o[k] != null && typeof o[k] !== "string") o[k] = String(o[k]); });
   return o;
 }
 function normDay(d) {
@@ -293,17 +294,31 @@ const fmtKg = x => x == null ? "" : String(Math.round(x * 100) / 100);
 function pctRange(s) { const m = String(s || "").match(/(\d+(?:\.\d+)?)(?:\s*-\s*(\d+(?:\.\d+)?))?/); return m ? [+m[1], +(m[2] || m[1])] : null; }
 function repRange(s) { const m = String(s || "").match(/(\d+)(?:\s*-\s*(\d+))?/); return m ? [+m[1], +(m[2] || m[1])] : null; }
 const liftKey = n => normT(n).toLowerCase();
-// last logged sets for a lift name before this day
-function lastLift(name, occ) {
-  const k = liftKey(name); if (!k) return null;
-  const L = logsByDate().filter(x => x.key !== occ.key && (!occ.date || x.date < occ.date));
-  for (let i = L.length - 1; i >= 0; i--) {
-    const v = L[i].v || {};
-    for (const id in v) { const it = v[id]; if (it && it.lift && liftKey(it.name) === k && (it.sets || []).some(s => num(s.kg) > 0)) return { log: L[i], val: it }; }
-  }
-  return null;
+// every earlier session of a lift (by name) before this day, oldest first
+function liftHistory(name, occ) {
+  const k = liftKey(name), out = []; if (!k) return out;
+  logsByDate().filter(x => x.key !== occ.key && (!occ.date || x.date < occ.date)).forEach(x => {
+    const v = x.v || {};
+    for (const id in v) { const it = v[id]; if (it && it.lift && liftKey(it.name) === k && (it.sets || []).some(s => num(s.kg) > 0)) { out.push({ log: x, val: it }); break; } }
+  });
+  return out;
 }
-const workKg = val => Math.max.apply(null, (val.sets || []).map(s => num(s.kg) || 0));
+function lastLift(name, occ) { const H = liftHistory(name, occ); return H.length ? H[H.length - 1] : null; }
+// a session's result for progression: hit = add weight next time, miss = counts toward a deload
+function liftResult(val, rule, rr0) {
+  const done = (val.sets || []).filter(s => s && (s.ok || num(s.reps) != null)), reps = done.map(s => num(s.reps) || 0), tgt = val.rr || rr0, all = done.length >= (val.n || done.length || 1);
+  if (rule === "double") { const top = tgt ? tgt[1] : null; return { hit: !!(all && top != null && reps.every(r => r >= top)), miss: !all || !tgt || reps.some(r => r < tgt[0]) }; }
+  const hit = !!(all && tgt && reps.every(r => r >= tgt[0]));
+  return { hit, miss: !hit };
+}
+// the session's work weight: today's weight if you changed it, else the weight most sets used (a one-off set weight doesn't count)
+function workKg(val) {
+  if (num(val.kg) > 0) return num(val.kg);
+  const all = (val.sets || []).filter(s => s && num(s.kg) > 0), main = all.filter(s => !s.own), use = main.length ? main : all, c = new Map();
+  use.forEach(s => c.set(num(s.kg), (c.get(num(s.kg)) || 0) + 1));
+  let best = 0, n = 0; c.forEach((k, kg) => { if (k > n || (k === n && kg > best)) { best = kg; n = k; } });
+  return best;
+}
 // what to lift today and why
 function liftPlan(occ, it) {
   const k = stepOf(occ, it), sets = clamp(parseInt(cyc(it.sets, k), 10) || 3, 1, 20), repsS = cyc(it.reps, k), rr = repRange(repsS);
@@ -325,14 +340,16 @@ function liftPlan(occ, it) {
   }
   const base = it.mode === "kg" ? num(cyc(it.load, k)) : null;
   if (!prev) { out.kg = base; out.why = base != null ? "Program weight" : "First time: pick a weight you can do with good form"; return out; }
-  const w = workKg(prev.val), done = (prev.val.sets || []).filter(s => s.ok || num(s.reps) != null);
-  const repsDone = done.map(s => num(s.reps) || 0), tgt = prev.val.rr || rr;
-  if (it.rule === "linear") {
-    const hit = done.length >= (prev.val.n || done.length) && tgt && repsDone.every(r => r >= tgt[0]);
-    out.kg = hit ? roundKg(w + inc) : w; out.why = hit ? "Up " + fmtKg(inc) + ": you made every rep last time (" + fmtShort(prev.log.date) + ")" : "Same as last time: not every rep was made on " + fmtShort(prev.log.date);
-  } else if (it.rule === "double") {
-    const top = tgt ? tgt[1] : null, hit = done.length >= (prev.val.n || done.length) && top && repsDone.every(r => r >= top);
-    out.kg = hit ? roundKg(w + inc) : w; out.why = hit ? "Up " + fmtKg(inc) + ": every set reached " + top + " reps last time" : "Same weight: build every set to " + (top || "the top of the range") + " reps first";
+  const w = workKg(prev.val), tgt = prev.val.rr || rr;
+  if (it.rule === "linear" || it.rule === "double") {
+    // deload (user's call 5 Dec 2026, StrongLifts default 3 sessions, 10%): misses in a row at the same weight
+    const H = liftHistory(it.name, occ), dlN = parseInt(it.dlN, 10), dlP = num(it.dlPct);
+    let c = 0; for (let i = H.length - 1; i >= 0; i--) { const x = H[i]; if (Math.abs(workKg(x.val) - w) > 1e-9 || !liftResult(x.val, it.rule, rr).miss) break; c++; }
+    out.misses = c;
+    if (dlN > 0 && dlP > 0 && c >= dlN) { out.kg = roundKg(w * (1 - dlP / 100)); out.deload = true; out.why = "Down " + fmtKg(dlP) + "%: " + plural(c, "missed session") + " in a row at " + fmtKg(w) + " " + U(); return out; }
+    const res = liftResult(prev.val, it.rule, rr), left = dlN > 0 && dlP > 0 && c ? " (" + c + " of " + dlN + " misses before a deload)" : "";
+    if (it.rule === "linear") { out.kg = res.hit ? roundKg(w + inc) : w; out.why = res.hit ? "Up " + fmtKg(inc) + ": you made every rep last time (" + fmtShort(prev.log.date) + ")" : "Same weight: not every rep was made on " + fmtShort(prev.log.date) + left; }
+    else { const top = tgt ? tgt[1] : null; out.kg = res.hit ? roundKg(w + inc) : w; out.why = res.hit ? "Up " + fmtKg(inc) + ": every set reached " + top + " reps last time" : "Same weight: build every set to " + (top || "the top of the range") + " reps first" + (res.miss ? left : ""); }
   } else if (base != null && base !== w && multi(it.load)) { out.kg = base; out.why = "Program weight for this cycle"; }
   else { out.kg = w; out.why = "Same as " + fmtShort(prev.log.date); }
   return out;
@@ -343,6 +360,25 @@ function saveRM(name, e, kg, reps, date) {
   return e > cur ? "high" : "low";
 }
 
+
+/* ---------------- warm-up sets (user's call 5 Dec 2026) ----------------
+   After StrongLifts' description: two sets of five with the empty bar, then jumps of 10-20 kg (25-45 lb) up to the work weight.
+   Lifts that start from the floor (deadlift, rows, cleans) start heavier: 40% of the work weight (Askesis's choice; StrongLifts gives no figure). */
+const BAR_LIFT = /squat|bench|deadlift|press|row|clean|snatch|lunge|rack pull|good ?morning|romanian|\brdl\b|thruster|jerk/i;
+const NOT_BAR = /\bdb\b|dumbbell|kettlebell|\bkb\b|machine|cable|smith|goblet|leg press|band|body ?weight|pull-?up|chin-?up|\bdips?\b|lat pull/i;
+const isBar = it => it.wu === "on" || (it.wu !== "off" && BAR_LIFT.test(it.name || "") && !NOT_BAR.test(it.name || ""));
+const wuOn = it => it.mode !== "free" && isBar(it);
+const fromFloor = n => /deadlift|\brows?\b|rack pull|clean|snatch/i.test(n || "");
+function warmups(work, name) {
+  const bar = num(DB.set.bar) || 0, jump = U() === "lb" ? 45 : 20;
+  if (!(work > 0) || work <= bar) return [];
+  const fl = fromFloor(name), start = fl ? Math.max(bar, roundKg(work * 0.4)) : bar;
+  if (start >= work) return [];
+  const out = fl ? [{ kg: start, reps: 5 }] : [{ kg: bar, reps: 5 }, { kg: bar, reps: 5 }], span = work - start, n = Math.max(0, Math.ceil(span / jump) - 1);
+  for (let i = 1; i <= n; i++) { const w = roundKg(start + span * i / (n + 1)); if (w > out[out.length - 1].kg && w < work) out.push({ kg: w, reps: 5 }); }
+  return out;
+}
+const restMissOf = it => { const r = String(it.restMiss || "").trim(); if (!r) return num(DB.set.restMiss) || 300; return r.indexOf(":") >= 0 ? (parseTime(r) || 0) * 60 : (num(r) || 0); };
 /* ---------------- charts ---------------- */
 function niceTicks(lo, hi, n) {
   const span = hi - lo, step0 = span / n, mag = Math.pow(10, Math.floor(Math.log10(step0))), r = step0 / mag;
@@ -459,7 +495,7 @@ function twoTap(label, armed, fn, cls) {
 
 /* ---------------- look: light/dark and accent ---------------- */
 // [name, light, dark]; contrast checked against white text (light) and #0E1A17 text (dark), and against the page background
-const ACC = { verdigris: ["Verdigris", "#2D6B5F", "#73B8A8"], bronze: ["Bronze", "#7A5A26", "#D3B072"], lapis: ["Lapis", "#2B4C7E", "#93B3E3"],
+const ACC = { verdigris: ["Verdigris", "#1E6B5C", "#67B8A5"], bronze: ["Bronze", "#7A5A26", "#D3B072"], lapis: ["Lapis", "#2B4C7E", "#93B3E3"],
   porphyry: ["Porphyry", "#6B2D3C", "#E5A0B0"], iron: ["Iron", "#3A4246", "#C3CACC"], olive: ["Olive", "#4A582B", "#B2C482"] };
 let lookSig = "";
 function applyLook() {
@@ -470,7 +506,7 @@ function applyLook() {
   const lt = "--acc:" + a[1] + ";--acc-ink:#ffffff;--series:" + a[1] + ";", dk = "--acc:" + a[2] + ";--acc-ink:#0E1A17;--series:" + a[2] + ";";
   let st = $("#lookcss"); if (!st) { st = h("style", { id: "lookcss" }); document.head.append(st); }
   st.textContent = ":root{" + lt + "}@media (prefers-color-scheme: dark){:root:not([data-theme=\"light\"]){" + dk + "}}:root[data-theme=\"dark\"]{" + dk + "}";
-  $$('meta[name="theme-color"]').forEach(m => m.setAttribute("content", L.mode === "dark" ? "#121618" : L.mode === "light" ? "#E8EAE5" : (/dark/.test(m.getAttribute("media") || "") ? "#121618" : "#E8EAE5")));
+  $$('meta[name="theme-color"]').forEach(m => m.setAttribute("content", L.mode === "dark" ? "#0E1213" : L.mode === "light" ? "#E5E7E2" : (/dark/.test(m.getAttribute("media") || "") ? "#0E1213" : "#E5E7E2")));
   applyIcon();
 }
 
@@ -491,7 +527,7 @@ function drawIcon(design, size, mask, bg) {
     for (let i = 0; i < 4; i++) g.fillRect(190 + i * 36, 172, 24, 214); // fluted shaft
     g.fillRect(166, 392, 180, 20); g.fillRect(146, 412, 220, 26);
   } else if (design === "initial") {
-    g.font = "330px Marcellus, 'Times New Roman', serif"; g.textAlign = "center"; g.textBaseline = "alphabetic"; g.fillText("A", 256, 372);
+    g.font = "700 330px 'GFS Neohellenic', 'Times New Roman', serif"; g.textAlign = "center"; g.textBaseline = "alphabetic"; g.fillText("A", 256, 372);
   } else {
     g.lineWidth = 34; g.beginPath(); g.ellipse(256, 256, 128, 104, 0, 0, Math.PI * 2); g.stroke();
     g.fillRect(239, 84, 34, 344); g.fillRect(205, 84, 102, 22); g.fillRect(205, 406, 102, 22);
@@ -516,11 +552,11 @@ function applyIcon() {
   const go = () => {
     const bg = (ACC[L.acc] || ACC.verdigris)[1], png = (n, m) => drawIcon(design, n, m, bg).toDataURL("image/png"), base = new URL("./", location.href).href;
     setLink("apple-touch-icon", png(180, false)); setLink("icon", png(192, false), { type: "image/png" });
-    const man = { name: "Askesis", short_name: "Askesis", id: base, start_url: base, scope: base, display: "standalone", orientation: "portrait", background_color: "#E8EAE5", theme_color: bg,
+    const man = { name: "Askesis", short_name: "Askesis", id: base, start_url: base, scope: base, display: "standalone", orientation: "portrait", background_color: "#E5E7E2", theme_color: bg,
       icons: [{ src: png(192, false), sizes: "192x192", type: "image/png" }, { src: png(512, false), sizes: "512x512", type: "image/png" }, { src: png(512, true), sizes: "512x512", type: "image/png", purpose: "maskable" }] };
     setLink("manifest", "data:application/manifest+json;charset=utf-8," + encodeURIComponent(JSON.stringify(man)));
   };
-  if (design === "initial" && document.fonts && document.fonts.load) document.fonts.load("100px Marcellus").then(go, go); else go();
+  if (design === "initial" && document.fonts && document.fonts.load) document.fonts.load("700 100px 'GFS Neohellenic'").then(go, go); else go();
 }
 
 /* ---------------- rest timer ---------------- */
@@ -532,20 +568,23 @@ function beep() {
   } catch (e) { /* no audio */ }
   if (navigator.vibrate) navigator.vibrate([250, 120, 250]);
 }
+// rest timer (user's call 5 Dec 2026, after StrongLifts): counts up from your last set and rings once at the rest time; 3 min after a good set and 5 min after a miss are StrongLifts' defaults
 function startTimer(sec, label) {
   sec = Math.round(sec); if (!(sec > 0)) return;
   try { audio = audio || new (window.AudioContext || window.webkitAudioContext)(); if (audio.state === "suspended") audio.resume(); } catch (e) { /* no audio */ }
-  TMR = { end: Date.now() + sec * 1000, total: sec, label: label || "Rest" }; tickTimer(); clearInterval(tmrI); tmrI = setInterval(tickTimer, 250);
+  TMR = { t0: Date.now(), target: sec, label: label || "Rest" }; tickTimer(); clearInterval(tmrI); tmrI = setInterval(tickTimer, 250);
 }
 function stopTimer() { TMR = null; clearInterval(tmrI); const b = $("#timer"); if (b) b.classList.add("hidden"); document.body.classList.remove("timing"); }
 function tickTimer() {
   const b = $("#timer"); if (!b || !TMR) return;
-  const left = Math.max(0, Math.ceil((TMR.end - Date.now()) / 1000));
+  const el = Math.max(0, Math.floor((Date.now() - TMR.t0) / 1000)), done = el >= TMR.target;
   b.classList.remove("hidden"); document.body.classList.add("timing");
-  $(".tt", b).textContent = left ? TMR.label + " " + Math.floor(left / 60) + ":" + pad(left % 60) : "Rest done: next set";
-  $(".tbar i", b).style.width = (100 * (1 - left / TMR.total)) + "%";
-  b.classList.toggle("done", !left);
-  if (!left && !TMR.rang) { TMR.rang = true; beep(); setTimeout(() => { if (TMR && TMR.rang) stopTimer(); }, 6000); }
+  $(".tt", b).textContent = Math.floor(el / 60) + ":" + pad(el % 60);
+  $(".tl2", b).textContent = (done ? "Rest done. " : "Rest " + fmtMin(TMR.target / 60) + ". ") + TMR.label;
+  $(".tbar i", b).style.width = Math.min(100, 100 * el / TMR.target) + "%";
+  b.classList.toggle("done", done);
+  if (done && !TMR.rang) { TMR.rang = true; beep(); toast("Rest done: " + TMR.label); }
+  if (el > TMR.target + 900) stopTimer();
 }
 
 /* ---------------- plate maths ---------------- */
@@ -563,13 +602,14 @@ function platesText(kg) {
 }
 
 /* ---------------- state ---------------- */
-const ui = { tab: "today", sel: null, sub: null, b: null, flash: "", lift: null, pv: "kg", card: null, meas: null };
+const ui = { tab: "today", sel: null, sub: null, b: null, flash: "", lift: null, pv: "kg", card: null, meas: null, wo: null, fin: null };
 const LOADED = /\d\s*(kg|lb)|\bkg\b|\blb\b|\bDB\b|\bKB\b|\bbar\b|belt|plate|vest|pack|weight/i;
+const MAXIM = ["Not soul alone, nor body alone, but a kind of synthesis of the two.", "Musonius Rufus, Lecture 6"];
 
 /* ---------------- cycle strip ---------------- */
 function renderStrip() {
   const el = $("#strip"); el.innerHTML = "";
-  const date = ui.sel || todayISO(), r = (ui.tab === "today" && DB.prog) ? instAt(date) : null;
+  const date = ui.sel || todayISO(), r = (ui.tab === "today" && DB.prog && !ui.wo) ? instAt(date) : null;
   el.classList.toggle("hidden", !(r && r.inst));
   if (!r || !r.inst) return;
   const inst = r.inst, today = todayISO(), cells = h("div", { class: "cells", style: "grid-template-columns:repeat(" + Math.min(inst.len, 14) + ",minmax(0,1fr))" });
@@ -585,16 +625,17 @@ function renderStrip() {
   el.append(h("div", { class: "in2" }, h("div", { class: "sh" }, h("b", { text: inst.ph.name }), h("span", { text: "Cycle " + (inst.k + 1) + " of " + inst.ph.reps }), h("span", { text: fmtShort(inst.start) + " to " + fmtShort(addDays(inst.start, inst.len - 1)) })), cells));
 }
 
-/* ---------------- day view ---------------- */
+/* ---------------- home: the day, Start, up next ---------------- */
+function findOcc(ref) { if (!ref) return null; const rd = dayAt(ref.date); return rd && rd.all ? rd.all.find(o => o.key === ref.key) || null : null; }
 function viewDay(v) {
   if (!DB.prog || ui.incoming) return viewWelcome(v);
   const P = DB.prog;
-  if (!isISO(P.start)) { v.append(h("div", { class: "card stack" }, h("h2", { text: "Pick a start date" }), h("p", { class: "small", text: "Day 1 of your program lands on this date." }), startInput(), )); return; }
+  if (!isISO(P.start)) { v.append(h("div", { class: "card stack" }, h("h2", { text: "Pick a start date" }), h("p", { class: "small", text: "Day 1 of your program lands on this date." }), startInput())); return; }
+  if (ui.wo) { const o = findOcc(ui.wo); if (o) return viewWorkout(v, o); ui.wo = null; }
   const date = ui.sel || todayISO(), r = instAt(date);
-  if (ui.flash) { v.append(h("div", { class: "banner good", role: "status", text: ui.flash })); ui.flash = ""; }
   if (r && r.before) {
     v.append(h("div", { class: "banner", text: P.name + " starts " + fmt(P.start, { year: "numeric" }) + ": " + plural(r.days, "day") + " to go. Here is day 1." }));
-    ui.sel = P.start; const rr = instAt(P.start); if (rr && rr.inst) v.append(dayBlock(resolveDay(rr.inst, rr.d)));
+    ui.sel = P.start; const rr = instAt(P.start); if (rr && rr.inst) homeDay(v, resolveDay(rr.inst, rr.d));
     return;
   }
   if (!r || r.after) {
@@ -604,28 +645,77 @@ function viewDay(v) {
       h("button", { class: "btn ghost", type: "button", onclick: () => go("build") }, "Open the program"), navRow(date)));
     return;
   }
-  v.append(dayBlock(resolveDay(r.inst, r.d)));
+  homeDay(v, resolveDay(r.inst, r.d));
 }
-function dayBlock(rd) {
-  const inst = rd.inst, el = h("section", { class: "stack", "aria-label": "Day" }), aw = awayOf(rd.date), lab = rd.day.label, ev = nextEvent(rd.date), evd = ev ? dnum(ev.date) - dnum(rd.date) : 0;
-  el.append(h("div", { class: "dayhead" }, h("div", { class: "when", text: fmtLong(rd.date) + (rd.date === todayISO() ? ", today" : "") }),
-    h("h1", { text: rd.all.length ? (rd.all.length > 1 ? plural(rd.all.length, "session") : rd.all[0].s.title) : "Rest" }),
-    h("div", { class: "where" }, h("span", { text: inst.ph.name }), h("span", { text: "Cycle " + (inst.k + 1) + "/" + inst.ph.reps }), h("span", { text: "Day " + (rd.d + 1) + "/" + inst.len }), lab ? h("span", { text: lab }) : null,
-      ev ? h("span", { class: "evc", text: evd ? plural(evd, "day") + " to " + ev.label : ev.label + " today" }) : null)));
-  if (aw) el.append(h("div", { class: "banner away" }, h("b", { text: "Away: " + (aw.label || "away") }), " (" + fmtShort(aw.from) + " to " + fmtShort(aw.to) + "). " + (rd.all.length ? "Log what you did instead; the plan stays underneath." : "")));
-  if (rd.src === "date") el.append(h("div", { class: "banner" }, "You changed this date only. ", h("button", { type: "button", class: "lnk", onclick: () => { delete DB.dates[rd.date]; save(); ui.flash = "This date is back to the program."; render(); } }, "Put it back")));
-  else if (rd.src === "cycle") el.append(h("div", { class: "banner", text: "This day has its own plan in cycle " + (inst.k + 1) + "." }));
-  if (rd.moved) el.append(h("div", { class: "banner", text: "Moved here from day " + (rd.t + 1) + "." }));
-  if (rd.pulled && !rd.occ.length) el.append(h("div", { class: "banner", text: "This day's session moved onto another day as a second session. The day is free." }));
-  if (!rd.all.length) el.append(restCard(rd));
-  rd.all.forEach((o, i) => el.append(sessionCard(o, i, rd)));
-  el.append(changeCard(rd), navRow(rd.date));
-  return el;
+// one line per item for the day's preview, with today's weight
+function itemLine(occ, it) {
+  const log = DB.logs[occ.key], V = (log && log.v && log.v[it.id]) || {}, k = stepOf(occ, it);
+  if (it.type === "lift") {
+    const p = liftPlan(occ, it), kg = num(V.kg) != null ? num(V.kg) : p.kg, done = (V.sets || []).filter(st => st && st.ok).length;
+    return [it.name || "Lift", p.sets + " × " + p.reps + (kg != null ? " at " + fmtKg(kg) + " " + U() : it.mode === "pct" && p.pct ? " at " + p.pct.join("-") + "%" : "") + (p.deload ? ", deload" : ""), done ? done + "/" + p.sets : ""];
+  }
+  if (it.type === "cardio") return [cardioName(it), cardioTarget(it, k).join(", "), V.ok || V.dist || V.time || (V.reps || []).some(Boolean) ? "logged" : ""];
+  if (it.type === "list") { const n = parseInt(cyc(it.rounds, k), 10) || 0; return [it.name || "Circuit", n ? plural(n, "round") : plural(it.rows.length, "exercise"), V.n ? V.n + "/" + n : ""]; }
+  if (it.type === "ticks") { const n = parseInt(cyc(it.n, k), 10) || 0; return [it.label || "Rounds", plural(n, "tick"), V.n ? V.n + "/" + n : ""]; }
+  if (it.type === "fields") return ["Log", it.labels.filter(Boolean).join(", "), ""];
+  return null;
+}
+function homeDay(v, rd) {
+  const inst = rd.inst, aw = awayOf(rd.date), today = todayISO(), ev = nextEvent(rd.date), evd = ev ? dnum(ev.date) - dnum(rd.date) : 0;
+  const hero = h("section", { class: "hero2", "aria-label": "The day" });
+  hero.append(h("div", { class: "when" }, h("span", { text: fmtLong(rd.date) + (rd.date === today ? ", today" : "") }),
+    h("span", { class: "where" }, inst.ph.name + ", cycle " + (inst.k + 1) + ", day " + (rd.d + 1) + (rd.day.label ? ", " + rd.day.label : ""))));
+  if (ev) hero.append(h("div", { class: "evc", text: evd ? plural(evd, "day") + " to " + ev.label : ev.label + " today" }));
+  hero.append(h("h1", { text: rd.all.length ? (rd.all.length > 1 ? plural(rd.all.length, "session") : rd.all[0].s.title) : "Rest" }));
+  if (!rd.all.length) hero.append(h("p", { class: "lead", text: rd.day.label ? rd.day.label + ". No training planned." : "No training planned." }));
+  rd.all.forEach(occ => {
+    const log = DB.logs[occ.key], done = isDone(occ), started = !!(log && (log.t0 || Object.keys(log.v || {}).length));
+    const blk = h("div", { class: "hs" });
+    if (rd.all.length > 1) blk.append(h("h2", { text: occ.s.title }));
+    if (occ.extra) blk.append(h("p", { class: "lead", text: occ.own ? "Your extra session." : "Second session, moved from day " + (occ.from + 1) + "." }));
+    const lines = occ.s.items.map(it => itemLine(occ, it)).filter(Boolean);
+    if (lines.length) blk.append(h("ul", { class: "prev" }, lines.map(l => h("li", null, h("b", { text: l[0] }), h("span", { text: l[1] }), l[2] ? h("i", { text: l[2] }) : null))));
+    else if (occ.s.notes) blk.append(h("p", { class: "lead", text: occ.s.notes }));
+    blk.append(h("div", { class: "hact" },
+      h("button", { type: "button", class: "start" + (done ? " done" : ""), onclick: () => openWorkout(occ) }, done ? "Done: view workout" : started ? "Continue workout" : rd.date > today ? "Preview workout" : "Start workout"),
+      log && log.sub ? null : h("button", { type: "button", class: "alt", onclick: () => { ui.sub = occ.key; render(); setTimeout(() => { const c = $("#sub-" + cssId(occ.key)); if (c) c.scrollIntoView({ block: "start" }); }, 30); } }, "Did something else")));
+    hero.append(blk);
+  });
+  v.append(hero);
+  if (ui.flash) { v.append(h("div", { class: "banner good", role: "status", text: ui.flash })); ui.flash = ""; }
+  if (aw) v.append(h("div", { class: "banner away" }, h("b", { text: "Away: " + (aw.label || "away") }), " (" + fmtShort(aw.from) + " to " + fmtShort(aw.to) + "). " + (rd.all.length ? "Log what you did instead; the plan stays underneath." : "")));
+  if (rd.src === "date") v.append(h("div", { class: "banner" }, "You changed this date only. ", h("button", { type: "button", class: "lnk", onclick: () => { delete DB.dates[rd.date]; save(); ui.flash = "This date is back to the program."; render(); } }, "Put it back")));
+  else if (rd.src === "cycle") v.append(h("div", { class: "banner", text: "This day has its own plan in cycle " + (inst.k + 1) + "." }));
+  if (rd.moved) v.append(h("div", { class: "banner", text: "Moved here from day " + (rd.t + 1) + "." }));
+  if (rd.pulled && !rd.occ.length) v.append(h("div", { class: "banner", text: "This day's session moved onto another day as a second session. The day is free." }));
+  rd.all.forEach(occ => {
+    if (occ.extra) {
+      const rm = occ.own ? twoTap("Remove this session", "Tap again to remove", () => { DB.extra[occ.inst.key] = extrasOf(occ.inst).filter(e => e.own !== occ.own); delete DB.own[occ.own]; save(); render(); }, "btn ghost sm")
+        : h("button", { type: "button", class: "btn ghost sm", onclick: () => { DB.extra[occ.inst.key] = extrasOf(occ.inst).filter(e => !(e.at === occ.d && e.t === occ.t && e.sid === occ.s.id)); save(); ui.flash = occ.s.title + " is back on day " + (occ.from + 1) + "."; render(); } }, "Put it back on day " + (occ.from + 1));
+      v.append(h("div", { class: "row" }, h("span", { class: "small", text: occ.s.title + ":" }), rm, occ.own ? h("button", { type: "button", class: "btn ghost sm", onclick: () => { ui.b = { own: occ.own }; go("build"); } }, "Edit it") : null));
+    }
+    const log = DB.logs[occ.key];
+    if ((log && log.sub) || (aw && !(log && log.done)) || ui.sub === occ.key) v.append(h("div", { class: "card stack", id: "sub-" + cssId(occ.key) }, rd.all.length > 1 ? h("h2", { text: occ.s.title }) : null, subCard(occ)));
+  });
+  if (!rd.all.length) v.append(restCard(rd));
+  if (!ui.sel || ui.sel === today) { const un = upNext(rd.date); if (un) v.append(un); }
+  v.append(changeCard(rd), navRow(rd.date), h("figure", { class: "maxim" }, h("blockquote", { text: MAXIM[0] }), h("figcaption", { text: MAXIM[1] })));
+}
+const cssId = k => String(k).replace(/[^A-Za-z0-9_-]/g, "_");
+function upNext(date) {
+  const rows = [];
+  for (let n = 1; n <= 60 && rows.length < 4; n++) {
+    const d = addDays(date, n), rd = dayAt(d); if (!rd || !rd.all) { if (rd && rd.after) break; continue; }
+    if (rd.all.length) rows.push(h("button", { type: "button", class: "unr", onclick: () => { ui.sel = d; ui.sub = null; render(); window.scrollTo(0, 0); } },
+      h("span", { class: "ud" }, h("b", { text: fmt(d, { month: undefined, day: "numeric", weekday: "short" }) }), h("span", { text: n === 1 ? "Tomorrow" : "In " + n + " days" })),
+      h("span", { class: "ut", text: rd.all.map(o => o.s.title).join(" + ") }), mark(rd.all[0].s.type, rd.all.every(isDone) ? "on" : "")));
+  }
+  return rows.length ? h("section", { class: "stack upnext" }, h("h2", { text: "Up next" }), h("div", { class: "unl" }, rows)) : null;
 }
 function restCard(rd) {
   const key = "day:" + rd.date, doc = DB.logs[key];
   const occ = { key, s: { title: "Rest", type: "other", items: [] }, date: rd.date, inst: rd.inst };
-  return h("div", { class: "card stack" }, h("p", { text: rd.day.label ? rd.day.label + ". No training planned." : "No training planned." }),
+  return h("div", { class: "card stack" }, h("h2", { text: "Rest day" }),
     field("Notes", area(doc && doc.notes, v => setLog(occ, d => { d.notes = v; d.rest = true; }), "Sleep, soreness, recovery you did", 2)));
 }
 function navRow(date) {
@@ -637,63 +727,136 @@ function startInput() {
   return h("div", { class: "row" }, i, h("button", { class: "btn", type: "button", onclick: () => { if (!isISO(i.value)) return; DB.prog.start = i.value; save(); render(); } }, "Set start date"));
 }
 
-/* ---------------- session card ---------------- */
-function sessionCard(occ, i, rd) {
-  const s = occ.s, t = typeOf(s.type), log = DB.logs[occ.key], el = h("div", { class: "card stack sess", style: "--kc:var(--t-" + t[0] + ")" });
-  const head = h("div", { class: "sh2" }, h("div", null, rd.all.length > 1 ? h("h2", { text: s.title }) : null, h("div", { class: "ty", text: t[2] + (rd.all.length > 1 ? ", session " + (i + 1) + " of " + rd.all.length : "") })), mark(s.type, isDone(occ) ? "on" : ""));
-  el.append(head);
-  if (occ.extra) {
-    const rm = occ.own ? twoTap("Remove this session", "Tap again to remove", () => { DB.extra[occ.inst.key] = extrasOf(occ.inst).filter(e => e.own !== occ.own); delete DB.own[occ.own]; save(); render(); }, "btn ghost sm")
-      : h("button", { type: "button", class: "btn ghost sm", onclick: () => { DB.extra[occ.inst.key] = extrasOf(occ.inst).filter(e => !(e.at === occ.d && e.t === occ.t && e.sid === s.id)); save(); ui.flash = s.title + " is back on day " + (occ.from + 1) + "."; render(); } }, "Put it back on day " + (occ.from + 1));
-    el.append(h("div", { class: "row" }, h("span", { class: "small", text: occ.own ? "Your extra session." : "Second session, moved from day " + (occ.from + 1) + "." }), rm,
-      occ.own ? h("button", { type: "button", class: "btn ghost sm", onclick: () => { ui.b = { own: occ.own }; go("build"); } }, "Edit it") : null));
-  }
+/* ---------------- workout screen ---------------- */
+let woI = 0;
+function openWorkout(occ) {
+  const log = DB.logs[occ.key];
+  if (occ.date <= todayISO() && !(log && log.done) && !(log && log.t0)) setLog(occ, d => { d.t0 = Date.now(); });
+  ui.wo = { date: occ.date, key: occ.key }; ui.fin = null; ui.sub = null; render(); window.scrollTo(0, 0);
+}
+function closeWorkout() { ui.wo = null; ui.fin = null; render(); window.scrollTo(0, 0); }
+const elapsedTxt = log => { if (!log || !log.t0) return ""; const m = ((log.t1 || Date.now()) - log.t0) / 60000; return m > 0 && m < 24 * 60 ? fmtMin(m) : ""; };
+function viewWorkout(v, occ) {
+  const s = occ.s, log = DB.logs[occ.key], done = isDone(occ);
+  clearInterval(woI);
+  const clock = h("span", { class: "clock", id: "woclock", text: elapsedTxt(log) });
+  if (log && log.t0 && !log.t1) woI = setInterval(() => { const c = $("#woclock"); if (!c) return clearInterval(woI); c.textContent = elapsedTxt(DB.logs[occ.key]); }, 1000);
+  v.append(h("header", { class: "wohead" },
+    h("button", { type: "button", class: "back", "aria-label": "Back to the day", onclick: closeWorkout }, "‹"),
+    h("div", { class: "wt" }, h("b", { text: s.title }), h("span", null, fmt(occ.date) + (occ.date === todayISO() ? ", today" : ""), clock)),
+    h("button", { type: "button", class: "fin" + (done ? " on" : ""), onclick: () => finishWorkout(occ) }, done ? "Done" : "Finish")));
+  if (ui.fin === occ.key) v.append(summaryCard(occ));
   if (s.items.some(it => it.hold) && occ.inst && !occ.own) {
     const held = heldBack(occ), asW = !!(log && log.asW);
-    if (held) el.append(h("div", { class: "banner" }, h("b", { text: "Held back. " }), "You haven't completed this session in an earlier cycle, so its hold items use the step after your last completed one. ",
+    if (held) v.append(h("div", { class: "banner" }, h("b", { text: "Held back. " }), "You haven't completed this session in an earlier cycle, so its hold items use the step after your last completed one. ",
       h("button", { type: "button", class: "lnk", onclick: () => { setLog(occ, d => { d.asW = true; }); render(); } }, "Do it as written")));
-    else if (asW) el.append(h("div", { class: "banner" }, "Doing it as written. ", h("button", { type: "button", class: "lnk", onclick: () => { setLog(occ, d => { d.asW = false; }); render(); } }, "Back to the held step")));
+    else if (asW) v.append(h("div", { class: "banner" }, "Doing it as written. ", h("button", { type: "button", class: "lnk", onclick: () => { setLog(occ, d => { d.asW = false; }); render(); } }, "Back to the held step")));
   }
-  if (s.notes) el.append(h("p", { class: "notes", text: s.notes }));
-  const subOn = !!((log && log.sub) || (awayOf(occ.date) && !(log && log.done)) || ui.sub === occ.key);
-  const items = h("div", { class: "stack" }, s.items.map(it => itemView(occ, it)));
-  if (subOn) el.append(subCard(occ), h("details", { class: "fold" }, h("summary", { text: "Planned session" }), items));
-  else el.append(items);
-  const done = isDone(occ);
-  const db = h("button", { type: "button", class: "done", "aria-pressed": String(done) }, done ? "✓ Done" : "Mark done");
-  db.addEventListener("click", () => { const on = !isDone(occ); setLog(occ, d => { d.done = on; }); if (on) afterDone(occ); render(); });
-  if (!subOn) el.append(h("div", { class: "quick" }, db, h("button", { type: "button", class: "btn ghost", onclick: () => { ui.sub = occ.key; render(); } }, "Did something else")));
-  const nt = area(log && log.notes, v => setLog(occ, d => { d.notes = v; }), "How it went, niggles, what to change", 2);
-  el.append(h("details", { class: "fold", open: !!(log && log.notes) }, h("summary", { text: "Notes" }), nt));
-  return el;
+  if (s.notes) v.append(h("p", { class: "notes card", text: s.notes }));
+  if (s.items.some(it => it.type === "lift" || it.type === "cardio" && it.how === "int" || it.type === "list" || it.type === "ticks")) v.append(h("p", { class: "hint", id: "disc-hint", text: "Tap a circle to log it. Tap again to take a rep off. Hold it to change the reps or weight." }));
+  s.items.forEach(it => { const c = itemCard(occ, it); if (c) v.append(c); });
+  if (!s.items.length) v.append(h("div", { class: "empty", text: "Nothing in this session yet. Add to it in Program." }));
+  const nt = area(log && log.notes, x => setLog(occ, d => { d.notes = x; }), "How it went, niggles, what to change", 2);
+  v.append(h("details", { class: "fold card", open: !!(log && log.notes) }, h("summary", { text: "Notes" }), nt),
+    h("button", { type: "button", class: "start big" + (done ? " done" : ""), onclick: () => finishWorkout(occ) }, done ? "Finished: see the summary" : "Finish workout"),
+    done ? h("button", { type: "button", class: "btn ghost", onclick: () => { setLog(occ, d => { d.done = false; delete d.t1; }); ui.fin = null; render(); } }, "Mark it not done") : null);
 }
-// marking done: lifts with ticked sets update the 1RM (raise only)
+function finishWorkout(occ) {
+  if (!isDone(occ)) { setLog(occ, d => { d.done = true; if (d.t0 && !d.t1) d.t1 = Date.now(); }); afterDone(occ); stopTimer(); }
+  ui.fin = occ.key; render(); window.scrollTo(0, 0);
+}
+// what the workout added up to, and what changes next time
+function summaryCard(occ) {
+  const log = DB.logs[occ.key] || { v: {} }, lifts = occ.s.items.filter(it => it.type === "lift");
+  let sets = 0, planned = 0, vol = 0; const prs = [], next = [];
+  const nx = Object.assign({}, occ, { key: occ.key + "#next", date: addDays(occ.date, 1) });
+  lifts.forEach(it => {
+    const V = log.v[it.id] || {}, p = liftPlan(occ, it); planned += p.sets;
+    (V.sets || []).forEach(st => { if (st && st.ok) { sets++; vol += (num(st.kg) || 0) * (num(st.reps) || 0); } });
+    const b = V.sets ? bestSet(V) : null, prev = bestE1rm(it.name, occ);
+    if (b && prev != null && b.e > prev) prs.push(it.name + ": est. 1RM " + fmtKg(b.e) + " " + U());
+    if (it.mode !== "pct" && (V.sets || []).some(st => st && st.ok)) {
+      const q = liftPlan(nx, it), now = num(V.kg) != null ? num(V.kg) : p.kg;
+      if (q.kg != null) next.push([it.name, fmtKg(q.kg) + " " + U(), q.deload ? "deload" : now != null && q.kg > now ? "up " + fmtKg(q.kg - now) : "same weight"]);
+    }
+  });
+  const dur = elapsedTxt(log);
+  const box = h("section", { class: "summ", "aria-label": "Workout summary" }, h("h2", { text: "Workout done" }),
+    h("div", { class: "stats" }, h("div", { class: "stat" }, h("b", { text: dur || "-" }), h("span", { text: "time" })),
+      h("div", { class: "stat" }, h("b", { text: planned ? sets + "/" + planned : String(sets) }), h("span", { text: "work sets" })),
+      h("div", { class: "stat" }, h("b", { text: vol ? fmtKg(Math.round(vol)) : "-" }), h("span", { text: U() + " lifted" }))));
+  if (prs.length) box.append(h("div", { class: "prl" }, h("b", { text: "Personal bests" }), h("ul", null, prs.map(x => h("li", { text: x })))));
+  if (next.length) box.append(h("div", { class: "nextl" }, h("b", { text: "Next time" }), h("ul", null, next.map(x => h("li", null, h("span", { text: x[0] }), h("b", { text: x[1] }), h("i", { text: x[2] }))))));
+  box.append(h("button", { type: "button", class: "start", onclick: closeWorkout }, "Back to the day"));
+  return box;
+}
+// marking done: lifts with logged sets update the 1RM (raise only)
 function afterDone(occ) {
   const log = DB.logs[occ.key]; if (!log) return;
   Object.values(log.v || {}).forEach(val => { if (val && val.lift) { const b = bestSet(val); if (b) saveRM(val.name, b.e, b.kg, b.reps, occ.date); } });
 }
 function bestSet(val) {
   let best = null;
-  (val.sets || []).forEach(st => { const kg = num(st.kg), r = num(st.reps); if (st.ok && kg > 0 && r > 0 && r <= 20) { const e = e1rm(kg, r); if (!best || e > best.e) best = { e, kg, reps: r }; } });
+  (val.sets || []).forEach(st => { if (!st) return; const kg = num(st.kg), r = num(st.reps); if (st.ok && kg > 0 && r > 0 && r <= 20) { const e = e1rm(kg, r); if (!best || e > best.e) best = { e, kg, reps: r }; } });
+  return best;
+}
+function bestE1rm(name, occ) {
+  const k = liftKey(name); let best = null;
+  logsByDate().forEach(x => { if (x.key === occ.key || (occ.date && x.date > occ.date)) return; Object.values(x.v || {}).forEach(o => { if (o && o.lift && liftKey(o.name) === k) { const b = bestSet(o); if (b && (best == null || b.e > best)) best = b.e; } }); });
   return best;
 }
 
-/* ---------------- items ---------------- */
-function itemView(occ, it) {
+/* ---------------- discs: tap to log, hold to edit ---------------- */
+function disc(o) {
+  const b = h("button", { type: "button", class: "disc " + (o.cls || ""), "aria-label": o.label, "aria-describedby": "disc-hint" }, h("span", { class: "dn", text: o.text == null ? "" : String(o.text) }), o.sub ? h("span", { class: "ds", text: o.sub }) : null);
+  let tm = 0, held = false;
+  const clear = () => { clearTimeout(tm); tm = 0; };
+  b.addEventListener("pointerdown", ev => { if (ev.button > 0) return; held = false; clear(); if (o.onHold) tm = setTimeout(() => { held = true; tm = 0; if (navigator.vibrate) navigator.vibrate(15); o.onHold(); }, 480); });
+  ["pointerup", "pointerleave", "pointercancel"].forEach(t => b.addEventListener(t, clear));
+  b.addEventListener("contextmenu", ev => { ev.preventDefault(); if (o.onHold && !held) { held = true; clear(); o.onHold(); } });
+  b.addEventListener("click", ev => { if (held) { held = false; ev.preventDefault(); return; } o.onTap(b); });
+  b.addEventListener("keydown", ev => { if ((ev.key === "e" || ev.key === "E") && o.onHold) { ev.preventDefault(); o.onHold(); } });
+  return b;
+}
+function paintDisc(b, o) {
+  b.className = "disc " + (o.cls || ""); b.setAttribute("aria-label", o.label);
+  $(".dn", b).textContent = o.text == null ? "" : String(o.text);
+  let sb = $(".ds", b); if (o.sub) { if (!sb) { sb = h("span", { class: "ds" }); b.append(sb); } sb.textContent = o.sub; } else if (sb) sb.remove();
+  if (!(window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches)) { b.classList.remove("pop"); void b.offsetWidth; b.classList.add("pop"); }
+}
+// a bottom sheet for the hold and weight editors
+function sheet(title, body, actions) {
+  closeSheet();
+  const wrap = h("div", { class: "sheetw", id: "sheet", onclick: ev => { if (ev.target === wrap) closeSheet(); } });
+  const box = h("div", { class: "sheet", role: "dialog", "aria-modal": "true", "aria-label": title }, h("h2", { text: title }), body, h("div", { class: "sact" }, actions));
+  wrap.append(box); document.body.append(wrap);
+  wrap.addEventListener("keydown", ev => { if (ev.key === "Escape") closeSheet(); });
+  setTimeout(() => { const f = $("input,button", box); if (f) f.focus(); }, 30);
+}
+function closeSheet() { const s = $("#sheet"); if (s) s.remove(); }
+function stepper(val, step, onSet, label, im) {
+  const i = h("input", { class: "in", value: val == null ? "" : String(val), inputmode: im || "decimal", "aria-label": label, autocomplete: "off", enterkeyhint: "done" });
+  i.addEventListener("input", () => onSet(i.value));
+  const bump = d => { const x = Math.max(0, (num(i.value) || 0) + d); i.value = fmtKg(Math.round(x * 1000) / 1000); onSet(i.value); };
+  return h("div", { class: "stepper" }, h("button", { type: "button", "aria-label": "Less", onclick: () => bump(-step) }, "−"), i, h("button", { type: "button", "aria-label": "More", onclick: () => bump(step) }, "+"));
+}
+
+/* ---------------- item cards ---------------- */
+const restOf = it => { const r = String(it.rest || "").trim(); if (!r) return num(DB.set.rest) || 0; return r.indexOf(":") >= 0 ? (parseTime(r) || 0) * 60 : (num(r) || 0); };
+function itemCard(occ, it) {
   const log = DB.logs[occ.key], val = log && log.v ? log.v[it.id] : null, k = stepOf(occ, it), held = it.hold && occ.inst && k < occ.inst.k;
-  const box = h("div", { class: "item" });
   const put = fn => setLog(occ, d => { d.v[it.id] = d.v[it.id] || {}; fn(d.v[it.id]); });
-  if (it.type === "note") { box.append(h("p", { class: "notes", text: it.text })); return box; }
-  if (it.type === "lift") return liftView(occ, it, val, box);
-  if (it.type === "cardio") return cardioView(occ, it, val || {}, box, k, held, put);
+  if (it.type === "note") return it.text ? h("p", { class: "notes card", text: it.text }) : null;
+  if (it.type === "lift") return liftCard(occ, it);
+  if (it.type === "cardio") return cardioCard(occ, it, val || {}, k, held, put);
+  const box = h("section", { class: "ex" });
   if (it.type === "list") {
     const rounds = parseInt(cyc(it.rounds, k), 10) || 0, V = val || {};
-    box.append(h("div", { class: "ih" }, h("b", { text: it.name || "Circuit" }), rounds ? h("span", { class: "rx", text: plural(rounds, "round") + (it.rest ? ", rest " + it.rest : "") }) : null));
+    box.append(h("div", { class: "exh" }, h("h3", { text: it.name || "Circuit" }), rounds ? h("span", { class: "spec", text: plural(rounds, "round") + (it.rest ? ", rest " + it.rest : "") }) : null));
     if (it.rows.length) box.append(h("div", { class: "tw" }, h("table", { class: "rx" }, h("tr", null, h("th", { text: "Exercise" }), h("th", { text: "Reps / dist" }), h("th", { text: "Load" })),
       it.rows.map(r => h("tr", null, h("td", { text: r.name }), h("td", { text: cyc(r.reps, k) }), h("td", { text: cyc(r.load, k) || "" }))))));
-    if (rounds) box.append(tickRow("Rounds", rounds, V.n || 0, n => { put(o => { o.list = true; o.name = it.name; o.n = n; }); }, String(it.rest || "").trim() ? restOf(it) : 0));
-    const loaded = it.rows.filter(r => LOADED.test(cyc(r.load, k) || ""));
-    loaded.forEach(r => {
+    if (rounds) box.append(tickRow("Rounds", rounds, V.n || 0, n => { put(o => { o.list = true; o.name = it.name; o.n = n; }); }, String(it.rest || "").trim() && occ.date === todayISO() ? restOf(it) : 0));
+    it.rows.filter(r => LOADED.test(cyc(r.load, k) || "")).forEach(r => {
       const last = lastWeight(r.name, occ), cur = V.w && V.w[r.name];
       const i = inp(cur != null ? cur : (last ? last.kg : ""), x => put(o => { o.list = true; o.name = it.name; o.w = o.w || {}; o.w[r.name] = x; }), { im: "decimal", label: r.name + " weight", ph: U(), cls: cur == null && last ? "pre" : "" });
       box.append(h("div", { class: "flds" }, h("div", { class: "f" }, h("span", null, r.name), h("span", { class: "small", text: "Program: " + cyc(r.load, k) + (cur == null && last ? ". Last: " + last.kg + " on " + fmtShort(last.date) : "") })), i));
@@ -701,20 +864,21 @@ function itemView(occ, it) {
     box.append(field("Time", inp(V.time, x => put(o => { o.list = true; o.name = it.name; o.time = x; }), { ph: "mm:ss" })));
     return box;
   }
-  if (it.type === "ticks") { const n = parseInt(cyc(it.n, k), 10) || 0, V = val || {}; box.append(tickRow(it.label || "Rounds", n, V.n || 0, x => put(o => { o.ticks = true; o.label = it.label; o.n = x; }), 0)); return box; }
+  if (it.type === "ticks") { const n = parseInt(cyc(it.n, k), 10) || 0, V = val || {}; box.append(h("div", { class: "exh" }, h("h3", { text: it.label || "Rounds" })), tickRow(it.label || "Rounds", n, V.n || 0, x => put(o => { o.ticks = true; o.label = it.label; o.n = x; }), 0)); return box; }
   if (it.type === "fields") {
     const V = (val && val.f) || {};
     box.append(h("div", { class: "flds" }, it.labels.filter(Boolean).map(l => field(l, inp(V[l], x => put(o => { o.fields = true; o.f = o.f || {}; o.f[l] = x; }), { im: /notes?|felt|where/i.test(l) ? "text" : "decimal" })))));
     return box;
   }
-  return box;
+  return null;
 }
+// round or tick discs: tap one to fill up to it
 function tickRow(label, n, cur, onSet, restSec) {
-  const row = h("div", { class: "ticks", role: "group", "aria-label": label }, h("span", { class: "tl", text: label }));
+  const row = h("div", { class: "discs", role: "group", "aria-label": label }), bs = [];
+  const paint = () => bs.forEach((b, j) => paintDisc(b, { cls: j < cur ? "ok" : "", text: j + 1, label: label + " " + (j + 1) + (j < cur ? ", done" : "") }));
   for (let i = 1; i <= Math.min(n, 30); i++) {
-    const b = h("button", { type: "button", "aria-pressed": String(i <= cur), "aria-label": label + " " + i }, String(i));
-    b.addEventListener("click", () => { const now = (i <= cur && i === cur) ? i - 1 : i; cur = now; $$("button", row).forEach((x, j) => x.setAttribute("aria-pressed", String(j + 1 <= now))); onSet(now); if (now === i && restSec && i < n) startTimer(restSec, "Rest"); });
-    row.append(b);
+    const b = disc({ cls: i <= cur ? "ok" : "", text: i, label: label + " " + i + (i <= cur ? ", done" : ""), onTap: () => { const now = cur === i ? i - 1 : i; cur = now; paint(); onSet(now); if (now === i && restSec && i < n) startTimer(restSec, label); } });
+    bs.push(b); row.append(b);
   }
   return row;
 }
@@ -723,96 +887,193 @@ function lastWeight(name, occ) {
   for (let i = L.length - 1; i >= 0; i--) for (const id in (L[i].v || {})) { const o = L[i].v[id]; if (o && o.w && num(o.w[name]) > 0) return { kg: o.w[name], date: L[i].date }; }
   return null;
 }
-const restOf = it => { const r = String(it.rest || "").trim(); if (!r) return num(DB.set.rest) || 0; return r.indexOf(":") >= 0 ? (parseTime(r) || 0) * 60 : (num(r) || 0); };
-function liftView(occ, it, val, box) {
-  const plan = liftPlan(occ, it), V = val || { sets: [] }, rest = restOf(it), held = it.hold && occ.inst && plan.step < occ.inst.k;
-  const loadTxt = it.mode === "pct" ? (plan.pct ? plan.pct.join("-") + "%" : "% of 1RM") : it.mode === "kg" ? (cyc(it.load, plan.step) ? cyc(it.load, plan.step) + " " + U() : "") : "";
-  box.append(h("div", { class: "ih" }, h("b", { text: it.name || "Lift" }), h("span", { class: "rx", text: plan.sets + " x " + plan.reps + (loadTxt ? " @ " + loadTxt : "") + (rest ? ", rest " + fmtMin(rest / 60) : "") + (held ? " (held step " + (plan.step + 1) + ")" : "") })));
-  if (plan.why) box.append(h("div", { class: "why", text: plan.why }));
-  if (it.mode === "pct" && plan.pct && !num(DB.rm[liftKey(it.name)])) {
-    const rmIn = inp("", () => {}, { im: "decimal", ph: U(), label: (it.name || "Lift") + " 1RM" });
-    rmIn.addEventListener("change", () => { const y = num(rmIn.value); if (!y) return; const k = liftKey(it.name); DB.rm[k] = y; DB.rmsrc[k] = { date: todayISO() }; save(); render(); });
-    box.append(h("div", { class: "awrow" }, h("span", { class: "small", text: "Your 1RM for " + (it.name || "this lift") }), h("div", { style: "width:110px" }, rmIn)));
-  }
-  const sets = h("div", { class: "sets" }, h("div", { class: "sethead", "aria-hidden": "true" }, h("span", { text: "Set" }), h("span", { text: U() }), h("span", { text: "Reps" }), h("span", { text: "Done" })));
-  const n = Math.max(plan.sets, (V.sets || []).length), est = h("div", { class: "est", "aria-live": "polite" });
+
+/* ---------------- lifts ---------------- */
+function liftCard(occ, it) {
+  const plan = liftPlan(occ, it), rest = restOf(it), restM = restMissOf(it), held = it.hold && occ.inst && plan.step < occ.inst.k, name = it.name || "Lift";
+  const cur = () => (DB.logs[occ.key] && DB.logs[occ.key].v[it.id]) || { sets: [] };
   const put = fn => setLog(occ, d => { const o = d.v[it.id] = d.v[it.id] || { lift: true, sets: [] }; o.lift = true; o.name = it.name; o.pct = plan.pct; o.rr = plan.rr; o.n = plan.sets; if (plan.pct && o.rm0 == null) o.rm0 = num(DB.rm[liftKey(it.name)]) || 0; o.sets = o.sets || []; fn(o); });
-  const paintEst = () => {
-    est.innerHTML = ""; const cur = DB.logs[occ.key] && DB.logs[occ.key].v[it.id], b = cur ? bestSet(cur) : null; if (!b) return;
-    const k = liftKey(it.name), saved = num(DB.rm[k]), prevBest = bestE1rm(it.name, occ);
-    est.append(h("span", { text: "Est. 1RM " + fmtKg(b.e) + " " + U() + " from " + fmtKg(b.kg) + " x " + b.reps + "." }));
-    if (prevBest != null && b.e > prevBest) est.append(h("span", { class: "pr", text: "Personal best." }));
-    if (saved && b.e < saved) est.append(h("button", { type: "button", class: "mini-btn", onclick: () => { DB.rm[k] = b.e; DB.rmsrc[k] = { kg: b.kg, reps: b.reps, date: occ.date }; save(); toast("1RM for " + it.name + " set to " + fmtKg(b.e) + " " + U() + "."); paintEst(); } }, "Use as 1RM"));
-    else if (saved && b.e > saved * 1.3) est.append(h("button", { type: "button", class: "mini-btn", onclick: () => { DB.rm[k] = b.e; DB.rmsrc[k] = { kg: b.kg, reps: b.reps, date: occ.date }; save(); paintEst(); } }, "Well above your 1RM: use it"));
-  };
-  for (let i = 0; i < n; i++) {
-    const st = (V.sets || [])[i] || {}, logged = st.kg != null && st.kg !== "";
-    const kg = inp(logged ? st.kg : (plan.kg != null ? fmtKg(plan.kg) : ""), x => { put(o => { o.sets[i] = Object.assign(o.sets[i] || {}, { kg: x }); }); kg.classList.remove("pre"); }, { im: "decimal", label: "Set " + (i + 1) + " " + U(), cls: logged ? "" : "pre" });
-    const reps = inp(st.reps, x => put(o => { o.sets[i] = Object.assign(o.sets[i] || {}, { reps: x }); }), { im: "numeric", ph: plan.reps || "reps", label: "Set " + (i + 1) + " reps" });
-    const tk = h("button", { type: "button", class: "tick", "aria-pressed": String(!!st.ok), "aria-label": "Set " + (i + 1) + " done" }, "✓");
-    tk.addEventListener("click", () => {
-      const on = tk.getAttribute("aria-pressed") !== "true";
-      if (on && !num(kg.value) && it.mode !== "free") { kg.focus(); toast("Enter the weight first."); return; }
-      const r = reps.value || (plan.rr ? String(plan.rr[1] === plan.rr[0] ? plan.rr[0] : plan.rr[0]) : "");
-      if (on && !reps.value && r) reps.value = r;
-      put(o => { o.sets[i] = Object.assign(o.sets[i] || {}, { kg: kg.value, reps: reps.value, ok: on }); });
-      kg.classList.remove("pre"); tk.setAttribute("aria-pressed", String(on));
-      if (on) { if (rest) startTimer(rest, "Rest"); const b = bestSet(DB.logs[occ.key].v[it.id]); if (b) { const res = saveRM(it.name, b.e, b.kg, b.reps, occ.date); if (res === "saved") toast("1RM for " + it.name + ": " + fmtKg(b.e) + " " + U() + "."); } }
-      paintEst();
-    });
-    sets.append(h("div", { class: "setrow" }, h("span", { class: "n", text: String(i + 1) }), kg, reps, tk));
+  const V = cur(), kgNow = () => { const x = num(cur().kg); return x != null ? x : plan.kg; };
+  const top = plan.rr ? plan.rr[1] : 5, low = plan.rr ? plan.rr[0] : top;
+  const box = h("section", { class: "ex lift", "aria-label": name });
+  const loadTxt = it.mode === "pct" ? (plan.pct ? plan.pct.join("-") + "% of 1RM" : "% of 1RM") : "";
+  const wbtn = h("button", { type: "button", class: "wbtn", "aria-label": "Weight for " + name + ", change it or see the plates" });
+  const paintW = () => { const x = kgNow(); wbtn.innerHTML = ""; wbtn.append(...[x != null ? h("b", { text: fmtKg(x) }) : h("b", { class: "q", text: it.mode === "free" ? "Your pick" : "Set weight" }), x != null ? h("span", { text: U() }) : null].filter(Boolean)); };
+  paintW();
+  wbtn.addEventListener("click", () => weightSheet(occ, it, plan, kgNow(), put));
+  box.append(h("div", { class: "exh" }, h("div", null, h("h3", { text: name }), h("span", { class: "spec", text: plan.sets + " × " + plan.reps + (loadTxt ? ", " + loadTxt : "") + (held ? ", held step " + (plan.step + 1) : "") })), wbtn));
+  if (plan.why) box.append(h("p", { class: "why" + (plan.deload ? " dl" : ""), text: plan.why }));
+  if (it.mode === "pct" && plan.pct && !num(DB.rm[liftKey(it.name)])) {
+    const rmIn = inp("", () => {}, { im: "decimal", ph: U(), label: name + " 1RM" });
+    rmIn.addEventListener("change", () => { const y = num(rmIn.value); if (!y) return; const kk = liftKey(it.name); DB.rm[kk] = y; DB.rmsrc[kk] = { date: todayISO() }; save(); render(); });
+    box.append(h("div", { class: "awrow" }, h("span", { class: "small", text: "Your 1RM for " + name }), h("div", { style: "width:110px" }, rmIn)));
   }
-  box.append(sets, est);
-  const pkg = plan.kg != null ? plan.kg : null;
+  // warm-up sets: not in history or 1RMs; the rest timer starts after the last one
+  const k0 = kgNow();
+  if (wuOn(it) && k0 > 0) {
+    const W = warmups(k0, it.name);
+    if (W.length) {
+      const wrow = h("div", { class: "discs wu", role: "group", "aria-label": "Warm-up sets" });
+      W.forEach((w, j) => {
+        const isOn = () => !!((cur().wu || [])[j]);
+        const lab = () => "Warm-up " + (j + 1) + ": " + w.reps + " at " + fmtKg(w.kg) + " " + U() + (isOn() ? ", done" : "");
+        const b = disc({ cls: "w" + (isOn() ? " ok" : ""), text: w.reps, sub: fmtKg(w.kg), label: lab(), onTap: btn => {
+          const on = !isOn(); put(o => { o.wu = Array.isArray(o.wu) ? o.wu : []; o.wu[j] = on; });
+          paintDisc(btn, { cls: "w" + (on ? " ok" : ""), text: w.reps, sub: fmtKg(w.kg), label: lab() });
+          if (on && j === W.length - 1 && rest && occ.date === todayISO()) startTimer(rest, name);
+        } });
+        wrow.append(b);
+      });
+      box.append(h("div", { class: "dlab" }, h("span", { text: "Warm-up" }), h("span", { class: "small", text: plural(W.length, "set") + ", no rest until the last" })), wrow);
+    }
+  }
+  // work sets
+  const n = Math.max(plan.sets, (V.sets || []).length), est = h("div", { class: "est", "aria-live": "polite" }), row = h("div", { class: "discs", role: "group", "aria-label": "Work sets" });
+  const stOf = i => (cur().sets || [])[i] || {}, logged = st => !!(st && (st.ok || (st.reps != null && st.reps !== "")));
+  const look = i => {
+    const st = stOf(i), on = logged(st), r = on ? num(st.reps) : null, kg = on ? num(st.kg) : kgNow(), own = on && st.own && kg != null && kg !== kgNow();
+    return { cls: on ? (r >= low ? "ok" : "miss") : "", text: on ? r : top, sub: own ? fmtKg(kg) : "", label: "Set " + (i + 1) + (on ? ": " + r + " reps at " + fmtKg(kg) + " " + U() + (r < low ? ", missed" : "") : ", " + top + " reps to do") };
+  };
+  const paintEst = () => {
+    est.innerHTML = ""; const b = bestSet(cur()); if (!b) return;
+    const kk = liftKey(it.name), saved = num(DB.rm[kk]), prevBest = bestE1rm(it.name, occ);
+    est.append(h("span", { text: "Est. 1RM " + fmtKg(b.e) + " " + U() + " from " + fmtKg(b.kg) + " × " + b.reps + "." }));
+    if (prevBest != null && b.e > prevBest) est.append(h("span", { class: "pr", text: "Personal best" }));
+    if (saved && b.e < saved) est.append(h("button", { type: "button", class: "mini-btn", onclick: () => { DB.rm[kk] = b.e; DB.rmsrc[kk] = { kg: b.kg, reps: b.reps, date: occ.date }; save(); toast("1RM for " + name + " set to " + fmtKg(b.e) + " " + U() + "."); paintEst(); } }, "Use as 1RM"));
+    else if (saved && b.e > saved * 1.3) est.append(h("button", { type: "button", class: "mini-btn", onclick: () => { DB.rm[kk] = b.e; DB.rmsrc[kk] = { kg: b.kg, reps: b.reps, date: occ.date }; save(); paintEst(); } }, "Well above your 1RM: use it"));
+  };
+  const btns = [];
+  for (let i = 0; i < n; i++) {
+    const b = disc(Object.assign(look(i), {
+      onTap: btn => {
+        if (kgNow() == null && it.mode !== "free") { weightSheet(occ, it, plan, null, put); toast("Set the weight first."); return; }
+        const st = stOf(i), r = logged(st) ? num(st.reps) : null, nx = r == null ? top : r > 0 ? r - 1 : null;
+        put(o => { o.sets[i] = nx == null ? {} : { kg: st.own ? st.kg : (kgNow() != null ? String(kgNow()) : ""), reps: String(nx), ok: true, own: st.own || undefined }; });
+        paintDisc(btn, look(i)); paintEst();
+        if (nx != null) {
+          if (i < n - 1 && occ.date === todayISO()) startTimer(nx >= low ? rest : restM, name + (nx >= low ? "" : ", missed set"));
+          const bb = bestSet(cur()); if (bb) saveRM(it.name, bb.e, bb.kg, bb.reps, occ.date);
+        }
+      },
+      onHold: () => setSheet(occ, it, plan, i, put, () => { paintDisc(btns[i], look(i)); paintEst(); })
+    }));
+    btns.push(b); row.append(b);
+  }
+  box.append(h("div", { class: "dlab" }, h("span", { text: "Work sets" }), h("span", { class: "small", text: rest ? "Rest " + fmtMin(rest / 60) + ", " + fmtMin(restM / 60) + " after a miss" : "" })), row, est);
   box.append(h("div", { class: "row" }, h("button", { type: "button", class: "mini-btn", onclick: () => { put(o => { o.sets.length = Math.max(o.sets.length, n); o.sets.push({}); }); render(); } }, "+ Set"),
-    pkg ? h("details", { class: "small" }, h("summary", { text: "Plates for " + fmtKg(pkg) + " " + U() }), h("span", { text: platesText(pkg) })) : null));
+    rest ? h("button", { type: "button", class: "mini-btn", onclick: () => startTimer(rest, name) }, "Rest " + fmtMin(rest / 60)) : null));
   paintEst();
   return box;
 }
-function bestE1rm(name, occ) {
-  const k = liftKey(name); let best = null;
-  logsByDate().forEach(x => { if (x.key === occ.key || (occ.date && x.date > occ.date)) return; Object.values(x.v || {}).forEach(o => { if (o && o.lift && liftKey(o.name) === k) { const b = bestSet(o); if (b && (best == null || b.e > best)) best = b.e; } }); });
-  return best;
+// hold on a set: change its reps or weight
+function setSheet(occ, it, plan, i, put, after) {
+  const st = ((DB.logs[occ.key] && DB.logs[occ.key].v[it.id] && DB.logs[occ.key].v[it.id].sets) || [])[i] || {}, cur = (DB.logs[occ.key] && DB.logs[occ.key].v[it.id]) || {};
+  const today = num(cur.kg) != null ? num(cur.kg) : plan.kg, top = plan.rr ? plan.rr[1] : 5;
+  let reps = st.reps != null && st.reps !== "" ? st.reps : String(top), kg = st.kg != null && st.kg !== "" ? st.kg : (today != null ? fmtKg(today) : "");
+  sheet("Set " + (i + 1) + ", " + (it.name || "Lift"), h("div", { class: "stack" }, field("Reps", stepper(reps, 1, x => { reps = x; }, "Reps", "numeric")), field("Weight (" + U() + ") for this set", stepper(kg, stepKg(), x => { kg = x; }, "Weight"))), [
+    h("button", { type: "button", class: "btn", onclick: () => { const r = num(reps), w = num(kg); put(o => { o.sets.length = Math.max(o.sets.length, i); o.sets[i] = r == null ? {} : { kg: w != null ? String(w) : "", reps: String(Math.round(r)), ok: true, own: w != null && w !== today ? true : undefined }; }); closeSheet(); after(); } }, "Save"),
+    h("button", { type: "button", class: "btn ghost", onclick: () => { put(o => { o.sets[i] = {}; }); closeSheet(); after(); } }, "Clear set"),
+    h("button", { type: "button", class: "btn ghost", onclick: closeSheet }, "Cancel")]);
+}
+// tap the weight: change today's weight and see the plates
+function weightSheet(occ, it, plan, kg, put) {
+  let w = kg != null ? fmtKg(kg) : "";
+  const plates = h("p", { class: "plates" }), wl = h("ul", { class: "wul" });
+  const paint = () => {
+    const x = num(w); plates.textContent = x > 0 ? platesText(x) : "Enter a weight to see the plates.";
+    wl.innerHTML = ""; if (x > 0 && wuOn(it)) warmups(x, it.name).forEach((s, j) => wl.append(h("li", null, h("b", { text: "Warm-up " + (j + 1) + ": " + s.reps + " × " + fmtKg(s.kg) + " " + U() }), h("span", { text: platesText(s.kg) }))));
+  };
+  sheet(it.name || "Weight", h("div", { class: "stack" }, field("Today's weight (" + U() + ")", stepper(w, stepKg(), x => { w = x; paint(); }, "Today's weight")),
+    plan.why ? h("p", { class: "small", text: "Plan: " + (plan.kg != null ? fmtKg(plan.kg) + " " + U() + ". " : "") + plan.why + "." }) : null, h("b", { text: "Plates" }), plates, wl), [
+    h("button", { type: "button", class: "btn", onclick: () => { const x = num(w); put(o => { if (x != null && x !== plan.kg) o.kg = String(x); else delete o.kg; }); closeSheet(); render(); } }, "Save"),
+    h("button", { type: "button", class: "btn ghost", onclick: closeSheet }, "Close")]);
+  paint();
 }
 
 /* ---------------- cardio ---------------- */
 const restSecs = r => { r = String(r || "").trim(); if (!r) return 0; return r.indexOf(":") >= 0 ? (parseTime(r) || 0) * 60 : (num(r) || 0); };
-function cardioView(occ, it, V, box, k, held, put) {
-  const sp = it.sport, u = SU(sp), Z = hrZones(), zn = parseInt(it.zone, 10), pool = num(it.pool), isInt = it.how === "int";
-  const n0 = parseInt(cyc(it.reps, k), 10) || 0, rd = num(cyc(it.rdist, k)), rt = parseTime(cyc(it.rtime, k)), rs = cyc(it.rest, k), perT = it.per === "time";
-  const tgt = [];
-  if (isInt) tgt.push((n0 ? n0 + " x " : "") + (perT ? (cyc(it.rtime, k) || "reps") : (rd ? fmtD(sp, rd) : "reps")) + (rs ? ", rest " + rs : ""));
+function cardioTarget(it, k) {
+  const sp = it.sport, u = SU(sp), Z = hrZones(), zn = parseInt(it.zone, 10), tgt = [];
+  const n0 = parseInt(cyc(it.reps, k), 10) || 0, rd = num(cyc(it.rdist, k)), rs = cyc(it.rest, k), perT = it.per === "time";
+  if (it.how === "int") tgt.push((n0 ? n0 + " × " : "") + (perT ? (cyc(it.rtime, k) || "reps") : (rd ? fmtD(sp, rd) : "reps")) + (rs ? ", rest " + rs : ""));
   else { const dist = cyc(it.dist, k), time = cyc(it.time, k); if (dist) tgt.push(dist + " " + u); if (time) tgt.push(time); }
   const load = hasLoad(sp) ? cyc(it.load, k) : ""; if (load) tgt.push(load + " " + U() + " load");
   if (zn >= 1 && zn <= 5) tgt.push("zone " + zn + (Z ? " (" + Z.z[zn - 1].lo + " to " + Z.z[zn - 1].hi + " bpm)" : ""));
-  box.append(h("div", { class: "ih" }, h("b", { text: cardioName(it) }), tgt.length ? h("span", { class: "rx", text: tgt.join(", ") + (held ? " (held step " + (k + 1) + ")" : "") }) : null));
+  return tgt;
+}
+function cardioCard(occ, it, V, k, held, put) {
+  const sp = it.sport, u = SU(sp), pool = num(it.pool), isInt = it.how === "int";
+  const n0 = parseInt(cyc(it.reps, k), 10) || 0, rd = num(cyc(it.rdist, k)), rt = parseTime(cyc(it.rtime, k)), rs = cyc(it.rest, k), perT = it.per === "time";
+  const box = h("section", { class: "ex cardio", "aria-label": cardioName(it) }), tgt = cardioTarget(it, k);
+  box.append(h("div", { class: "exh" }, h("div", null, h("h3", { text: cardioName(it) }), tgt.length ? h("span", { class: "spec", text: tgt.join(", ") + (held ? " (held step " + (k + 1) + ")" : "") }) : null)));
   if (it.desc) box.append(h("p", { class: "notes", text: it.desc }));
   const cur = () => (DB.logs[occ.key] && DB.logs[occ.key].v[it.id]) || {};
   const tag = o => { o.cardio = true; o.name = cardioName(it); o.sport = sp; if (isInt) { o.how = "int"; o.per = it.per; o.rdist = rd; o.rtime = rt; } else delete o.how; };
   const out = h("div", { class: "why", "aria-live": "polite" });
   const lapsTxt = d => sp === "swim" && pool > 0 && d > 0 ? ", " + (Math.round(d / pool * 10) / 10) + " laps of " + fmtD(sp, pool) : "";
   if (isInt) {
-    const logged = Array.isArray(V.reps) ? V.reps : [], n = Math.max(n0, logged.length, 1), rest = restSecs(rs), rows = h("div", { class: "reps" });
-    rows.append(h("div", { class: "rephead", "aria-hidden": "true" }, h("span", { text: "Rep" }), h("span", { text: perT ? "Distance (" + u + ")" : "Time" }), h("span", { text: rateName(sp) })));
-    const rateCell = [];
+    // interval reps as discs: tap = done as planned, hold = enter the rep's time (or distance)
+    const n = Math.max(n0, (Array.isArray(V.reps) ? V.reps : []).length, 1), rest = restSecs(rs), row = h("div", { class: "discs", role: "group", "aria-label": "Reps" }), btns = [];
+    const val = i => (cur().reps || [])[i];
+    const look = i => { const x = val(i), on = x != null && x !== "", m = on && x !== "✓" ? (perT ? num(x) : parseTime(x)) : null;
+      return { cls: on ? "ok" : "", text: on ? (x === "✓" ? "✓" : perT ? x : fmtMin(m)) : i + 1, sub: (() => { if (!(on && m && !perT && rd)) return ""; const pc = rateFmt(sp, rateOf(sp, rd, m)).replace(/ .*/, ""); return pc === fmtMin(m) ? "" : pc; })(), label: "Rep " + (i + 1) + (on ? (x === "✓" ? ", done" : ": " + x) : ", to do") }; };
     const paint = () => {
-      const R = cur().reps || [], vals = R.map(x => perT ? num(x) : parseTime(x));
-      rateCell.forEach((c, i) => { const x = vals[i], r = x > 0 ? (perT ? rateOf(sp, x, rt) : rateOf(sp, rd, x)) : null; c.textContent = r ? rateFmt(sp, r) : ""; });
-      const ok = vals.filter(x => x > 0), td = perT ? ok.reduce((a, x) => a + x, 0) : ok.length * (rd || 0), tt = perT ? ok.length * (rt || 0) : ok.reduce((a, x) => a + x, 0), r = rateOf(sp, td, tt);
-      out.textContent = ok.length ? plural(ok.length, "rep") + (td ? ", " + fmtD(sp, td) : "") + (tt ? " in " + fmtMin(tt) : "") + (r ? ", average " + rateFmt(sp, r) : "") + lapsTxt(td) : "";
+      const R = cur().reps || [], done = R.filter(x => x != null && x !== ""), vals = R.map(x => x && x !== "✓" ? (perT ? num(x) : parseTime(x)) : null);
+      const ok = vals.filter(x => x > 0), td = perT ? ok.reduce((a, x) => a + x, 0) : done.length * (rd || 0), tt = perT ? ok.length * (rt || 0) : ok.reduce((a, x) => a + x, 0), r = perT ? rateOf(sp, td, tt) : rateOf(sp, ok.length * (rd || 0), tt);
+      const timeTxt = !tt ? "" : perT || ok.length === done.length ? " in " + fmtMin(tt) : " (" + ok.length + " timed, " + fmtMin(tt) + ")";
+      out.textContent = done.length ? plural(done.length, "rep") + (td ? ", " + fmtD(sp, td) : "") + timeTxt + (r ? ", average " + rateFmt(sp, r) : "") + lapsTxt(td) : "";
     };
+    const setRep = (i, x) => put(o => { tag(o); o.reps = Array.isArray(o.reps) ? o.reps : []; o.reps.length = Math.max(o.reps.length, i); o.reps[i] = x; });
     for (let i = 0; i < n; i++) {
-      const c = h("span", { class: "rr" }); rateCell.push(c);
-      const x = inp(logged[i], v => { put(o => { tag(o); o.reps = Array.isArray(o.reps) ? o.reps : []; o.reps[i] = v; }); paint(); }, { im: perT ? "decimal" : "text", ph: perT ? "" : "m:ss", label: "Rep " + (i + 1) + (perT ? " distance" : " time") });
-      x.addEventListener("change", () => { if (rest && occ.date === todayISO() && (perT ? num(x.value) : parseTime(x.value)) > 0 && i < n - 1) startTimer(rest, "Rest"); });
-      rows.append(h("div", { class: "reprow" }, h("span", { class: "n", text: String(i + 1) }), x, c));
+      const b = disc(Object.assign(look(i), {
+        onTap: btn => { const on = !(val(i) != null && val(i) !== ""); setRep(i, on ? "✓" : ""); paintDisc(btn, look(i)); paint(); if (on && rest && i < n - 1 && occ.date === todayISO()) startTimer(rest, cardioName(it)); },
+        onHold: () => {
+          let x = val(i) && val(i) !== "✓" ? val(i) : "";
+          sheet("Rep " + (i + 1) + ", " + cardioName(it), field(perT ? "Distance (" + u + ")" : "Time (m:ss)", inp(x, y => { x = y; }, { im: perT ? "decimal" : "text", ph: perT ? (fineUnit(sp) ? "400" : "1.2") : "1:45", label: perT ? "Distance" : "Time" })), [
+            h("button", { type: "button", class: "btn", onclick: () => { setRep(i, normT(x) || "✓"); closeSheet(); paintDisc(btns[i], look(i)); paint(); } }, "Save"),
+            h("button", { type: "button", class: "btn ghost", onclick: () => { setRep(i, ""); closeSheet(); paintDisc(btns[i], look(i)); paint(); } }, "Clear rep"),
+            h("button", { type: "button", class: "btn ghost", onclick: closeSheet }, "Cancel")]);
+        } }));
+      btns.push(b); row.append(b);
     }
-    box.append(rows, h("div", { class: "row" }, h("button", { type: "button", class: "mini-btn", onclick: () => { put(o => { tag(o); o.reps = Array.isArray(o.reps) ? o.reps : []; o.reps.length = Math.max(o.reps.length, n); o.reps.push(""); }); render(); } }, "+ Rep")), out);
+    box.append(h("div", { class: "dlab" }, h("span", { text: "Reps" }), h("span", { class: "small", text: "Hold a rep to enter its " + (perT ? "distance" : "time") })), row,
+      h("div", { class: "row" }, h("button", { type: "button", class: "mini-btn", onclick: () => { put(o => { tag(o); o.reps = Array.isArray(o.reps) ? o.reps : []; o.reps.length = Math.max(o.reps.length, n); o.reps.push(""); }); render(); } }, "+ Rep"),
+        rest ? h("button", { type: "button", class: "mini-btn", onclick: () => startTimer(rest, cardioName(it)) }, "Rest " + fmtMin(rest / 60)) : null), out);
     paint();
   } else {
-    const paint = () => { const o = cur(), d = num(o.dist), t = parseTime(o.time), r = rateOf(sp, d, t); out.textContent = r ? rateName(sp) + " " + rateFmt(sp, r) + lapsTxt(d) : lapsTxt(d).replace(/^, /, ""); };
-    const mk = (f, lab, ph, im) => field(lab, inp(V[f], x => { put(o => { tag(o); o[f] = x; }); paint(); }, { ph, im }));
+    // one effort: a done disc, a stopwatch, a lap counter for swims, then the numbers
     const dist = cyc(it.dist, k), time = cyc(it.time, k);
+    const ins = {};
+    const paint = () => { const o = cur(), d = num(o.dist), t = parseTime(o.time), r = rateOf(sp, d, t); out.textContent = r ? rateName(sp) + " " + rateFmt(sp, r) + lapsTxt(d) : lapsTxt(d).replace(/^, /, ""); };
+    const mk = (f, lab, ph, im) => { ins[f] = inp(V[f], x => { put(o => { tag(o); o[f] = x; }); paint(); }, { ph, im, label: lab }); return field(lab, ins[f]); };
+    const look = () => ({ cls: cur().ok ? "ok big" : "big", text: cur().ok ? "✓" : "Done", label: cur().ok ? cardioName(it) + ", done" : "Mark " + cardioName(it) + " done" });
+    const dd = disc(Object.assign(look(), { onTap: btn => {
+      const on = !cur().ok;
+      put(o => { tag(o); o.ok = on; if (on) { if (!o.dist && num(dist) != null) o.dist = dist; if (!o.time && time) o.time = time; } });
+      if (on) { if (ins.dist && !ins.dist.value && cur().dist) ins.dist.value = cur().dist; if (ins.time && !ins.time.value && cur().time) ins.time.value = cur().time; }
+      paintDisc(btn, look()); paint();
+    } }));
+    const sw = h("button", { type: "button", class: "swb" }), swt = h("span", { class: "swt" });
+    let swI = 0;
+    const paintSw = () => { const t0 = cur().sw0; sw.textContent = t0 ? "Stop" : "Start timer"; sw.classList.toggle("on", !!t0); swt.textContent = t0 ? fmtMin((Date.now() - t0) / 60000) : ""; };
+    sw.addEventListener("click", () => {
+      const t0 = cur().sw0;
+      if (t0) { const m = (Date.now() - t0) / 60000; put(o => { tag(o); delete o.sw0; o.time = fmtMin(m); }); if (ins.time) ins.time.value = cur().time; clearInterval(swI); paint(); }
+      else { put(o => { tag(o); o.sw0 = Date.now(); }); swI = setInterval(() => { if (!document.body.contains(swt)) return clearInterval(swI); paintSw(); }, 1000); }
+      paintSw();
+    });
+    if (cur().sw0) swI = setInterval(() => { if (!document.body.contains(swt)) return clearInterval(swI); paintSw(); }, 1000);
+    paintSw();
+    const tools = h("div", { class: "cdo" }, dd, h("div", { class: "stack" }, h("span", { class: "small", text: "Tap Done to log the plan" + (dist || time ? " (" + [dist ? dist + " " + u : "", time].filter(Boolean).join(", ") + ")" : "") + ", or time it." }), h("div", { class: "row" }, sw, swt)));
+    box.append(tools);
+    if (sp === "swim" && pool > 0) {
+      const lc = h("b", { class: "lapn" });
+      const paintL = () => { lc.textContent = String(cur().laps || 0); };
+      const bump = d => { put(o => { tag(o); o.laps = Math.max(0, (o.laps || 0) + d); o.dist = String(Math.round(o.laps * pool)); }); if (ins.dist) ins.dist.value = cur().dist; paintL(); paint(); };
+      box.append(h("div", { class: "laps" }, h("button", { type: "button", class: "lapb", onclick: () => bump(1) }, "+ Lap"), h("div", { class: "lapc" }, lc, h("span", { text: "laps of " + fmtD(sp, pool) })), h("button", { type: "button", class: "mini-btn", "aria-label": "Take a lap off", onclick: () => bump(-1) }, "−")));
+      paintL();
+    }
+    const load = hasLoad(sp) ? cyc(it.load, k) : "";
     box.append(h("div", { class: "flds" + (hasLoad(sp) ? " c3" : "") }, mk("dist", "Distance (" + u + ")", dist || "", "decimal"), mk("time", "Time", time || "mm:ss", "text"), hasLoad(sp) ? mk("load", "Load (" + U() + ")", load || "", "decimal") : null), out);
     paint();
   }
@@ -826,7 +1087,7 @@ function cardioView(occ, it, V, box, k, held, put) {
     }
     if (it.rpe) {
       const g = h("div", { class: "rpe", role: "group", "aria-label": "Effort, 1 to 10" });
-      for (let i = 1; i <= 10; i++) g.append(h("button", { type: "button", "aria-pressed": String(+V.rpe === i), onclick: ev => { const on = +cur().rpe !== i; put(o => { tag(o); if (on) o.rpe = i; else delete o.rpe; }); $$("button", g).forEach((b, j) => b.setAttribute("aria-pressed", String(on && j + 1 === i))); } }, String(i)));
+      for (let i = 1; i <= 10; i++) g.append(h("button", { type: "button", "aria-pressed": String(+V.rpe === i), onclick: () => { const on = +cur().rpe !== i; put(o => { tag(o); if (on) o.rpe = i; else delete o.rpe; }); $$("button", g).forEach((b, j) => b.setAttribute("aria-pressed", String(on && j + 1 === i))); } }, String(i)));
       extra.append(h("div", { class: "f" }, h("span", { class: "fl", text: "Effort (RPE): 1 easy, 10 flat out" }), g));
     }
     box.append(extra);
@@ -844,7 +1105,7 @@ function subCard(occ) {
   const chips = h("div", { class: "seg", role: "group", "aria-label": "Type" }, SUB_TYPES.map(t => h("button", { type: "button", "aria-pressed": String(cur.type === t), onclick: () => {
     const was = cur.type === SUB_REST; cur.type = cur.type === t ? "" : t;
     if (cur.type === SUB_REST && isDone(occ)) setLog(occ, d => { d.done = false; });
-    saveS(); ui.sub = occ.key; render(); if (cur.type === SUB_REST && !was) setTimeout(() => { const n = $("#view textarea"); if (n) n.focus(); }, 30);
+    saveS(); ui.sub = occ.key; render(); if (cur.type === SUB_REST && !was) setTimeout(() => { const n = $("#sub-" + cssId(occ.key) + " textarea"); if (n) n.focus(); }, 30);
   } }, t)));
   const nt = area(cur.notes, x => { cur.notes = x; saveS(); }, isRest ? "Why: recalled to work, sick, sore, travel, and any recovery you did" : "Where, how it felt", isRest ? 4 : 2);
   if (isRest) box.append(chips, field("Why you rested, and any recovery", nt), h("p", { class: "small", text: "A rest day never counts as the planned session." }));
@@ -884,7 +1145,6 @@ function changeCard(rd) {
     changed ? h("button", { type: "button", class: "btn ghost", onclick: () => { delete DB.moves[inst.key]; (extrasOf(inst)).forEach(e => { if (e.own) delete DB.own[e.own]; }); delete DB.extra[inst.key]; save(); ui.flash = "This cycle is back as planned."; render(); } }, "Put this cycle back as planned") : null);
   return h("details", { class: "fold card", open: ui.card === "change" ? true : null }, h("summary", { text: changed ? "Change this day (cycle changed)" : "Change this day" }), body);
 }
-
 /* ---------------- plan ---------------- */
 function cycleStats(inst) {
   let n = 0, done = 0;
@@ -1132,8 +1392,12 @@ function itemEditor(s, it, i) {
     if (it.mode === "pct") box.append(f("load", "% of 1RM (by cycle)", { ph: "70-75 or 65-75, 70-80, 75-85" }), h("p", { class: "small", text: "The weight comes from your 1RM, or scales from what you lifted last time when the % changes." }));
     if (it.mode !== "pct") box.append(h("div", { class: "f" }, h("span", { class: "fl", text: "Progression" }), seg([["none", "As written"], ["linear", "Add weight when every rep is made"], ["double", "Double progression"]], it.rule, k => { it.rule = k; save(); render(); }, "Progression")),
       it.rule === "double" ? h("p", { class: "small", text: "Use a rep range like 8-12. Same weight until every set reaches the top, then add weight." }) : null,
-      it.rule !== "none" ? f("inc", "Add each time (" + U() + ")", { im: "decimal", ph: String(stepKg()) }) : null);
-    box.append(h("div", { class: "flds" }, f("rest", "Rest between sets", { ph: fmtMin((num(DB.set.rest) || 0) / 60) + " (default)" })), hold());
+      it.rule !== "none" ? f("inc", "Add each time (" + U() + ")", { im: "decimal", ph: String(stepKg()) }) : null,
+      it.rule !== "none" ? h("div", { class: "flds" }, f("dlN", "Deload after this many missed sessions in a row", { im: "numeric", ph: "3" }), f("dlPct", "Deload by (%)", { im: "decimal", ph: "10" })) : null,
+      it.rule !== "none" ? h("p", { class: "small", text: "A miss repeats the weight. Misses in a row at the same weight drop it by the deload %. Blank or 0 turns deloads off. StrongLifts' defaults: 3 sessions, 10%." }) : null);
+    box.append(h("div", { class: "flds" }, f("rest", "Rest after a set", { ph: fmtMin((num(DB.set.rest) || 0) / 60) + " (default)" }), f("restMiss", "Rest after a missed set", { ph: fmtMin((num(DB.set.restMiss) || 300) / 60) + " (default)" })),
+      h("div", { class: "f" }, h("span", { class: "fl", text: "Warm-up sets" }), seg([["", "Barbell lifts (auto)"], ["on", "On"], ["off", "Off"]], it.wu || "", k => { it.wu = k; save(); render(); }, "Warm-up sets")),
+      h("p", { class: "small", text: (isBar(it) && it.mode !== "free" ? "Warm-ups show" : "No warm-ups") + " for this lift: two sets of five with the empty bar, then steps of up to " + (U() === "lb" ? "45 lb" : "20 kg") + " to the work weight. Deadlifts and rows start at 40% of it." }), hold());
   } else if (it.type === "cardio") {
     const sp = it.sport, u = SU(sp), Z = hrZones();
     const tick = (key, text) => h("label", { class: "chk small" }, (() => { const c = h("input", { type: "checkbox" }); c.checked = !!it[key]; c.addEventListener("change", () => { it[key] = c.checked; save(); }); return c; })(), text);
@@ -1290,17 +1554,17 @@ function liftSeries(name) {
 function cEff(o) {
   const sp = o.sport || guessSport(o.name);
   if (o.how === "int") {
-    const perT = o.per === "time", vals = (o.reps || []).map(x => perT ? num(x) : parseTime(x)).filter(x => x > 0);
-    const dist = perT ? vals.reduce((a, x) => a + x, 0) : vals.length * (num(o.rdist) || 0), time = perT ? vals.length * (num(o.rtime) || 0) : vals.reduce((a, x) => a + x, 0);
-    return { sp, dist: dist || null, time: time || null, reps: vals.length };
+    const perT = o.per === "time", R = (o.reps || []).filter(x => x != null && x !== ""), vals = R.map(x => x === "✓" ? null : perT ? num(x) : parseTime(x)).filter(x => x > 0);
+    const dist = perT ? vals.reduce((a, x) => a + x, 0) : R.length * (num(o.rdist) || 0), time = perT ? vals.length * (num(o.rtime) || 0) : vals.reduce((a, x) => a + x, 0);
+    return { sp, dist: dist || null, time: time || null, reps: R.length, pdist: perT ? dist : vals.length * (num(o.rdist) || 0) };
   }
-  return { sp, dist: num(o.dist), time: parseTime(o.time), reps: 0 };
+  return { sp, dist: num(o.dist), time: parseTime(o.time), reps: 0, pdist: num(o.dist) };
 }
 const cKey = o => (normT(o.name) || sportLabel(o.sport || guessSport(o.name))).toLowerCase();
 function cardioNames() { const s = new Map(); allVals(o => o.cardio).forEach(({ o }) => { const e = cEff(o); if (e.dist || e.time) s.set(cKey(o), normT(o.name) || sportLabel(e.sp)); }); return Array.from(s.values()); }
 function cardioSeries(name) {
   const k = normT(name).toLowerCase();
-  return allVals(o => o.cardio && cKey(o) === k).map(({ log, o }) => { const e = cEff(o); return { date: log.date, sp: e.sp, dist: e.dist, time: e.time, pace: rateOf(e.sp, e.dist, e.time), load: num(o.load), hr: num(o.hr), rpe: num(o.rpe), reps: e.reps }; }).filter(x => x.dist || x.time);
+  return allVals(o => o.cardio && cKey(o) === k).map(({ log, o }) => { const e = cEff(o); return { date: log.date, sp: e.sp, dist: e.dist, time: e.time, pace: rateOf(e.sp, e.pdist, e.time), load: num(o.load), hr: num(o.hr), rpe: num(o.rpe), reps: e.reps }; }).filter(x => x.dist || x.time);
 }
 function fieldNames() { const s = new Set(); allVals(o => o.fields).forEach(({ o }) => Object.keys(o.f || {}).forEach(l => { if (num(o.f[l]) != null) s.add(l); })); return Array.from(s); }
 function sessionsOn(date) { return Object.values(DB.logs).filter(x => x && x.date === date && x.done && x.key.indexOf("day:") !== 0).length; }
@@ -1596,7 +1860,8 @@ function viewSetup(v) {
     h("div", { class: "flds" }, h("div", { class: "f" }, h("span", { class: "fl", text: "Weight" }), seg([["kg", "kg"], ["lb", "lb"]], U(), k => { S.units = k; if (k === "lb" && S.step === 2.5) S.step = 5; if (k === "kg" && S.step === 5) S.step = 2.5; save(); render(); }, "Weight unit")),
       h("div", { class: "f" }, h("span", { class: "fl", text: "Distance" }), seg([["km", "km"], ["mi", "mi"]], DU(), k => { S.dist = k; save(); render(); }, "Distance unit"))),
     h("div", { class: "flds" }, field("Smallest jump (" + U() + ")", inp(S.step, x => { S.step = num(x) || S.step; save(); }, { im: "decimal" }), "Weights round to this."),
-      field("Default rest", inp(fmtMin((num(S.rest) || 0) / 60), x => { const m = parseTime(x); if (m != null) { S.rest = Math.round(String(x).indexOf(":") >= 0 ? m * 60 : m); save(); } }, { ph: "1:30" }), "Starts after you tick a set."),
+      field("Rest after a set", inp(fmtMin((num(S.rest) || 0) / 60), x => { const m = parseTime(x); if (m != null) { S.rest = Math.round(String(x).indexOf(":") >= 0 ? m * 60 : m); save(); } }, { ph: "3:00" }), "Counts up from each set you log."),
+      field("Rest after a missed set", inp(fmtMin((num(S.restMiss) || 300) / 60), x => { const m = parseTime(x); if (m != null) { S.restMiss = Math.round(String(x).indexOf(":") >= 0 ? m * 60 : m); save(); } }, { ph: "5:00" }), "A set short of its reps."),
       field("Bar (" + U() + ")", inp(S.bar, x => { S.bar = num(x) || 0; save(); }, { im: "decimal" })),
       field("Plates you have (" + U() + ")", inp((S.plates || []).join(", "), x => { S.plates = x.split(/[,\s]+/).map(Number).filter(n => n > 0); save(); }, { ph: "25, 20, 15, 10, 5, 2.5, 1.25" })))));
   v.append(awayCard());
@@ -1691,9 +1956,9 @@ $$("[data-tab]").forEach(b => b.addEventListener("click", () => {
 $$("#timer button").forEach(b => b.addEventListener("click", () => {
   const t = b.dataset.t; if (!TMR) return;
   if (t === "x") return stopTimer();
-  TMR.end += (+t) * 1000; TMR.total = Math.max(TMR.total, Math.ceil((TMR.end - Date.now()) / 1000)); TMR.rang = false; tickTimer();
+  TMR.target = Math.max(15, TMR.target + (+t)); if (Date.now() - TMR.t0 < TMR.target * 1000) TMR.rang = false; tickTimer();
 }));
-if (typeof window.__askesisTest === "function") window.__askesisTest({ get DB() { return DB; }, set DB(x) { DB = x; }, ui, render, go, instAt, resolveDay, liftPlan, stepOf, normProg, normDB, packProg, unpackProg, adoptProgram, saveNow, e1rm, hrZones, zoneOf, goalStatus, rateOf, startGuide });
+if (typeof window.__askesisTest === "function") window.__askesisTest({ get DB() { return DB; }, set DB(x) { DB = x; }, ui, render, go, instAt, resolveDay, dayAt, liftPlan, warmups, openWorkout, get TMR() { return TMR; }, stepOf, normProg, normDB, packProg, unpackProg, adoptProgram, saveNow, e1rm, hrZones, zoneOf, goalStatus, rateOf, startGuide });
 load();
 render();
 checkHash();
@@ -1702,7 +1967,7 @@ if ("serviceWorker" in navigator && location.protocol === "https:") navigator.se
 })();
 // Askesis service worker: network first for the app's own files, so updates arrive; cached copy when offline.
 const CACHE = "askesis-__VER__";
-const CORE = ["./", "index.html", "app.js", "style.css", "manifest.webmanifest", "icons/icon-180.png", "icons/icon-192.png", "icons/icon-512.png", "icons/icon-512-maskable.png", "fonts/marcellus-400.woff2", "fonts/atkinson-400.woff2", "fonts/atkinson-700.woff2", "fonts/atkinson-400-italic.woff2"];
+const CORE = ["./", "index.html", "app.js", "style.css", "manifest.webmanifest", "icons/icon-180.png", "icons/icon-192.png", "icons/icon-512.png", "icons/icon-512-maskable.png", "fonts/neohellenic-700.woff2", "fonts/neohellenic-greek-700.woff2", "fonts/atkinson-400.woff2", "fonts/atkinson-700.woff2", "fonts/atkinson-400-italic.woff2"];
 self.addEventListener("install", e => { e.waitUntil(caches.open(CACHE).then(c => Promise.all(CORE.map(u => c.add(u).catch(() => null))))); self.skipWaiting(); });
 self.addEventListener("activate", e => { e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim())); });
 self.addEventListener("fetch", e => {
